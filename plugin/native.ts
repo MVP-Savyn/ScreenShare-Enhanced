@@ -1,9 +1,13 @@
 import { ConnectSrc, CspPolicies, ImageAndMediaSrc } from "@main/csp";
 import { app, BrowserWindow, desktopCapturer, shell, systemPreferences, type IpcMainInvokeEvent } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import type { AudioStatus, AudioTarget, DaemonSessionInfo, NativeCaptureSource, RoomInfo, SystemCapabilities } from "./types.ts";
 
 // Extend CSP additively so local daemon WS/HTTP and Cloudflare Quick Tunnel signaling work cleanly
@@ -475,6 +479,103 @@ export async function openExternalUrl(_ev: IpcMainInvokeEvent, url: string): Pro
         return { ok: true };
     }
     return { ok: false };
+}
+
+const FIREWALL_RULE_NAME = "ScreenShare Enhanced P2P";
+
+async function checkWindowsFirewallAllowed(binPath: string): Promise<boolean> {
+    try {
+        const { stdout } = await execFileAsync(
+            "powershell.exe",
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                `$p = '${binPath.replace(/'/g, "''")}'; $ok = Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -and $_.Program.ToLower() -eq $p.ToLower() } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }; if ($ok) { 'ALLOWED' } else { 'MISSING' }`
+            ],
+            { windowsHide: true, timeout: 6000 }
+        );
+        return stdout.includes("ALLOWED");
+    } catch {
+        return false;
+    }
+}
+
+export async function checkFirewallStatus(_ev: IpcMainInvokeEvent): Promise<{
+    supported: boolean;
+    allowed: boolean;
+    platform: string;
+    binaryPath: string | null;
+}> {
+    if (process.platform !== "win32") {
+        return { supported: false, allowed: true, platform: process.platform, binaryPath: null };
+    }
+    const bin = resolveDaemonBinary();
+    if (!bin) {
+        return { supported: true, allowed: false, platform: "win32", binaryPath: null };
+    }
+    const allowed = await checkWindowsFirewallAllowed(bin);
+    return { supported: true, allowed, platform: "win32", binaryPath: bin };
+}
+
+/**
+ * Triggers a standard Windows UAC elevation prompt to add explicit Inbound Allow rules
+ * (UDP + TCP) for screenshare-daemon.exe in Windows Defender Firewall so direct P2P works cleanly.
+ */
+export async function allowInFirewall(_ev: IpcMainInvokeEvent): Promise<{
+    ok: boolean;
+    allowed: boolean;
+    message: string;
+}> {
+    if (process.platform !== "win32") {
+        return {
+            ok: true,
+            allowed: true,
+            message: "En macOS/Linux no hace falta configurar Firewall de Windows."
+        };
+    }
+    const bin = resolveDaemonBinary();
+    if (!bin) {
+        return { ok: false, allowed: false, message: "No se encontró screenshare-daemon.exe." };
+    }
+
+    const escapedBin = bin.replace(/'/g, "''");
+    const ruleName = FIREWALL_RULE_NAME;
+    // Remove any stale rules with our name or blocking rules for this exact binary, then add clean Allow UDP+TCP rules.
+    const innerCmd = [
+        `netsh advfirewall firewall delete rule name="${ruleName} (UDP)" program="${bin}" 2>$null | Out-Null`,
+        `netsh advfirewall firewall delete rule name="${ruleName} (TCP)" program="${bin}" 2>$null | Out-Null`,
+        `Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -and $_.Program.ToLower() -eq '${escapedBin.toLowerCase()}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue`,
+        `netsh advfirewall firewall add rule name="${ruleName} (UDP)" dir=in action=allow program="${bin}" protocol=UDP enable=yes profile=any`,
+        `netsh advfirewall firewall add rule name="${ruleName} (TCP)" dir=in action=allow program="${bin}" protocol=TCP enable=yes profile=any`
+    ].join("; ");
+
+    try {
+        await execFileAsync(
+            "powershell.exe",
+            [
+                "-NoProfile",
+                "-Command",
+                `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',${JSON.stringify(innerCmd)}`
+            ],
+            { windowsHide: true, timeout: 45_000 }
+        );
+    } catch {
+        return {
+            ok: false,
+            allowed: false,
+            message: "Se canceló la solicitud de permisos de administrador (UAC)."
+        };
+    }
+
+    const allowed = await checkWindowsFirewallAllowed(bin);
+    return {
+        ok: allowed,
+        allowed,
+        message: allowed
+            ? "Permisos de Firewall activados para P2P directo."
+            : "No se pudo confirmar la regla de Firewall. Inténtalo de nuevo."
+    };
 }
 
 export async function openPopoutPip(_ev: IpcMainInvokeEvent, url: string): Promise<{ ok: boolean }> {

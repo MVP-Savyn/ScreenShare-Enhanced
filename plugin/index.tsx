@@ -63,6 +63,22 @@ const currentConfig: StreamConfig = {
 };
 
 let detectedMaxRefreshHz = 60;
+let firewallStatus: { supported: boolean; allowed: boolean } = { supported: false, allowed: true };
+
+async function requestFirewallAllow(onUpdated?: () => void): Promise<void> {
+    const native = getNative();
+    if (!native?.allowInFirewall) return;
+    try {
+        const res = await native.allowInFirewall();
+        if (res?.allowed) {
+            firewallStatus = { supported: true, allowed: true };
+        }
+        showToast(res?.message || (res?.ok ? "Permisos de Firewall activados." : "No se pudieron aplicar los permisos."));
+        onUpdated?.();
+    } catch (err: any) {
+        showToast(`Error pidiendo permisos de Firewall: ${err?.message || "desconocido"}`);
+    }
+}
 
 function configToProfile(cfg: StreamConfig): ShareProfile {
     const height = cfg.mode === "game" ? 1440 : cfg.mode === "screen" ? 1440 : cfg.height;
@@ -476,6 +492,11 @@ function openSettingsMenu(
                     if (overlayStatsEl) overlayStatsEl.style.display = settings.store.showStatsHud ? "inline-flex" : "none";
                 }
             },
+            ...(firewallStatus.supported ? [{
+                label: firewallStatus.allowed ? "Firewall P2P: Permitido ✓" : "Permitir en Firewall (P2P)",
+                checked: firewallStatus.allowed,
+                onClick: () => { void requestFirewallAllow(onConfigChanged); }
+            }] : []),
             {
                 label: extras?.loopbackOk === false ? "Loopback estándar" : "Audio WASAPI sin eco",
                 checked: true,
@@ -1758,6 +1779,26 @@ function openEnhancedPickerModal() {
     errorEl.className = "sse-error-banner";
     errorEl.style.display = "none";
 
+    const fwBanner = document.createElement("div");
+    fwBanner.className = "sse-error-banner";
+    fwBanner.style.cssText = "display:none;align-items:center;justify-content:space-between;gap:12px;background:rgba(245,197,66,0.12);border:1px solid rgba(245,197,66,0.38);color:#ffe08a;";
+    const fwText = document.createElement("span");
+    fwText.textContent = "El Firewall de Windows puede bloquear el P2P directo.";
+    const fwBtn = document.createElement("button");
+    fwBtn.type = "button";
+    fwBtn.textContent = "Permitir P2P";
+    fwBtn.style.cssText = "background:linear-gradient(135deg,#c98a12,#f5c542);color:#09090d;border:none;border-radius:8px;padding:6px 12px;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap;";
+    fwBtn.onclick = () => {
+        fwBtn.disabled = true;
+        fwBtn.textContent = "Esperando UAC…";
+        void requestFirewallAllow(() => {
+            fwBtn.disabled = false;
+            fwBtn.textContent = "Permitir P2P";
+            fwBanner.style.display = (firewallStatus.supported && !firewallStatus.allowed) ? "flex" : "none";
+        });
+    };
+    fwBanner.append(fwText, fwBtn);
+
     const scroll = document.createElement("div");
     scroll.className = "sse-clone-scroll";
 
@@ -1794,7 +1835,7 @@ function openEnhancedPickerModal() {
 
     footerActions.append(stopBtn, gearBtn);
     footer.append(qualityBtn, footerActions);
-    modal.append(top, errorEl, scroll, footer);
+    modal.append(top, errorEl, fwBanner, scroll, footer);
     backdrop.appendChild(modal);
 
     const launch = (
@@ -1968,12 +2009,19 @@ function openEnhancedPickerModal() {
 
     Promise.all([
         native.listCaptureSources(),
-        navigator.mediaDevices.enumerateDevices().catch(() => [])
+        navigator.mediaDevices.enumerateDevices().catch(() => []),
+        typeof native.checkFirewallStatus === "function"
+            ? native.checkFirewallStatus().catch(() => ({ supported: false, allowed: true }))
+            : Promise.resolve({ supported: false, allowed: true })
     ])
-        .then(([resp, mediaDevs]: [any, MediaDeviceInfo[]]) => {
+        .then(([resp, mediaDevs, fw]: [any, MediaDeviceInfo[], any]) => {
             if (pickerModalRoot !== backdrop) return;
             sources = resp?.sources || [];
             loopbackOk = Boolean(resp?.processLoopbackSupported);
+            if (fw && typeof fw.supported === "boolean") {
+                firewallStatus = { supported: fw.supported, allowed: Boolean(fw.allowed) };
+                fwBanner.style.display = (firewallStatus.supported && !firewallStatus.allowed) ? "flex" : "none";
+            }
 
             // Detect highest real monitor refresh rate to lock unsupported FPS options (e.g. 120fps on 60Hz!)
             const maxHz = sources
