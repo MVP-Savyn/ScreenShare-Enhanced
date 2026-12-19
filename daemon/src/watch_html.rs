@@ -1,0 +1,585 @@
+//! Zero-dependency standalone P2P WebRTC viewer page served directly by screenshare-daemon.
+//! Lets anyone watch a ScreenShare Enhanced stream in any modern browser with optional stats HUD.
+
+pub const WATCH_HTML: &str = r#"<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ScreenShare Enhanced — P2P Directo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #090b10; color: #f2f4f8; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; height: 100vh; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  video, canvas { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  canvas { display: none; }
+  .bar { position: fixed; top: 12px; left: 12px; right: 12px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 8px; }
+  .pill { pointer-events: auto; background: rgba(15, 19, 28, .78); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,.12); border-radius: 999px; padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+  .dot.ok { background: #22c55e; }
+  .dot.err { background: #ef4444; }
+  button { pointer-events: auto; background: rgba(255,255,255,.1); color: #fff; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+  button:hover { background: rgba(255,255,255,.18); }
+  .hud { position: fixed; bottom: 14px; left: 14px; background: rgba(10,14,22,.84); backdrop-filter: blur(12px); border: 1px solid rgba(255,255,255,.12); border-radius: 10px; padding: 10px 14px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; line-height: 1.6; display: none; min-width: 220px; }
+  .hud.open { display: block; }
+  .muted { color: #94a3b8; }
+</style>
+</head>
+<body>
+  <video id="v" autoplay playsinline></video>
+  <canvas id="c"></canvas>
+  <div class="bar">
+    <div class="pill"><span id="dot" class="dot"></span><span id="status">Conectando P2P…</span></div>
+    <div style="display:flex;gap:6px">
+      <button id="relayBtn" style="display:none">⇄ Relay HTTPS</button>
+      <button id="retryBtn" style="display:none">↻ Reintentar</button>
+      <button id="unmuteBtn" style="display:none">🔊 Activar audio</button>
+      <button id="hudBtn">📊 Stats</button>
+      <button id="fsBtn">⛶ Pantalla completa</button>
+    </div>
+  </div>
+  <div id="hud" class="hud"></div>
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const room = qs.get("room") || "";
+  const token = qs.get("token") || "";
+  const name = qs.get("name") || "Espectador";
+  const strictP2p = qs.get("mode") === "p2p";
+  const video = document.getElementById("v");
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const statusEl = document.getElementById("status");
+  const dot = document.getElementById("dot");
+  const hud = document.getElementById("hud");
+  const unmuteBtn = document.getElementById("unmuteBtn");
+  const retryBtn = document.getElementById("retryBtn");
+  const relayBtn = document.getElementById("relayBtn");
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsProto}//${location.host}/ws?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}&role=viewer&name=${encodeURIComponent(name)}`;
+
+  document.getElementById("hudBtn").onclick = () => hud.classList.toggle("open");
+  retryBtn.onclick = () => { location.reload(); };
+  relayBtn.onclick = () => { activateRelayFallback("manual"); };
+  document.getElementById("fsBtn").onclick = () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen().catch(() => {});
+  };
+  unmuteBtn.onclick = () => { video.muted = false; video.play().catch(() => {}); unmuteBtn.style.display = "none"; };
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    dot.className = "dot" + (cls ? " " + cls : "");
+  }
+
+  function detectVideoCodecs() {
+    try {
+      const caps = RTCRtpReceiver.getCapabilities("video");
+      if (!caps) return ["H264"];
+      const list = new Set();
+      for (const c of caps.codecs) {
+        const m = (c.mimeType || "").toUpperCase();
+        if (m.includes("AV1")) list.add("AV1");
+        else if (m.includes("H265") || m.includes("HEVC")) list.add("H265");
+        else if (m.includes("VP9")) list.add("VP9");
+        else if (m.includes("H264")) list.add("H264");
+      }
+      return Array.from(list);
+    } catch { return ["H264"]; }
+  }
+
+  let pc = null;
+  let hostId = null;
+  let ws = null;
+  let statsTimer = null;
+  let prevBytes = 0;
+  let prevFrames = 0;
+  let prevTs = 0;
+  let remoteStream = null;
+  let pendingCandidates = [];
+  let lastError = "";
+  let hostLabel = "Host • Pantalla";
+  let locCands = { host: 0, srflx: 0, relay: 0, mdns: 0 };
+  let remCands = { host: 0, srflx: 0, relay: 0 };
+  let relayMode = false;
+  let relayWatchdog = null;
+  let decoder = null;
+  let decoderCodec = "";
+  let relayFrames = 0;
+  let relayBytes = 0;
+  let relayPrevFrames = 0;
+  let relayPrevBytes = 0;
+  let relayPrevTs = 0;
+  let relayW = 0;
+  let relayH = 0;
+  let streamReadySent = false;
+  let swarmParentId = null;
+  let swarmDepth = 0;
+  const childPcs = new Map();
+  let relayOutStream = null;
+  const ICE_CFG = {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" }
+    ]
+  };
+
+  function markStreamReadyOnce() {
+    if (streamReadySent || !ws || ws.readyState !== 1) return;
+    streamReadySent = true;
+    ws.send(JSON.stringify({ type: "stream-ready" }));
+  }
+
+  function getOutgoingStream() {
+    if (relayMode) {
+      if (!relayOutStream && typeof canvas.captureStream === "function") {
+        try { relayOutStream = canvas.captureStream(60); } catch {}
+      }
+      return relayOutStream;
+    }
+    return remoteStream;
+  }
+
+  async function addSwarmChild(childId) {
+    const outStream = getOutgoingStream();
+    if (!outStream || !outStream.getVideoTracks().length || !ws || ws.readyState !== 1) return;
+    const old = childPcs.get(childId);
+    if (old) { try { old.close(); } catch {} childPcs.delete(childId); }
+    const cpc = new RTCPeerConnection(ICE_CFG);
+    childPcs.set(childId, cpc);
+    for (const track of outStream.getTracks()) {
+      cpc.addTrack(track, outStream);
+    }
+    cpc.onicecandidate = (ev) => {
+      if (ev.candidate && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "swarm-ice", to: childId, candidate: ev.candidate }));
+      }
+    };
+    cpc.onconnectionstatechange = () => {
+      if (cpc.connectionState === "failed" || cpc.connectionState === "closed") {
+        childPcs.delete(childId);
+        try { cpc.close(); } catch {}
+      }
+    };
+    try {
+      const offer = await cpc.createOffer();
+      await cpc.setLocalDescription(offer);
+      ws.send(JSON.stringify({ type: "swarm-offer", to: childId, sdp: cpc.localDescription }));
+    } catch {}
+  }
+
+  function closeSwarmChild(childId) {
+    const cpc = childPcs.get(childId);
+    if (cpc) {
+      childPcs.delete(childId);
+      try { cpc.close(); } catch {}
+    }
+  }
+
+  function findSpsCodec(u8) {
+    for (let i = 0; i + 7 < u8.length; i++) {
+      let sc = 0;
+      if (u8[i] === 0 && u8[i+1] === 0 && u8[i+2] === 1) sc = 3;
+      else if (u8[i] === 0 && u8[i+1] === 0 && u8[i+2] === 0 && u8[i+3] === 1) sc = 4;
+      if (sc > 0 && (u8[i + sc] & 0x1F) === 7 && i + sc + 3 < u8.length) {
+        const hx = b => b.toString(16).padStart(2, "0");
+        return `avc1.${hx(u8[i+sc+1])}${hx(u8[i+sc+2])}${hx(u8[i+sc+3])}`;
+      }
+    }
+    return "avc1.4d0032";
+  }
+
+  function activateRelayFallback(reason) {
+    if (relayMode) return;
+    if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
+    if (!("VideoDecoder" in window)) {
+      lastError = "Tu navegador no soporta WebCodecs para Relay HTTPS.";
+      return;
+    }
+    relayMode = true;
+    relayBtn.style.display = "none";
+    if (pc) { try { pc.close(); } catch {} pc = null; }
+    video.style.display = "none";
+    canvas.style.display = "block";
+    setStatus(`${hostLabel} • Conectando Relay HTTPS…`);
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: "relay-start", reason }));
+    }
+  }
+
+  function handleRelayBinary(buf) {
+    if (!relayMode) return;
+    const u8 = new Uint8Array(buf);
+    if (u8.byteLength < 10) return;
+    const isKey = (u8[0] & 1) === 1;
+    const view = new DataView(buf);
+    const ptsUs = Number(view.getBigUint64(1, true));
+    const payload = u8.subarray(9);
+    relayBytes += u8.byteLength;
+
+    if (!decoder || decoder.state === "closed") {
+      if (!isKey) return;
+      decoderCodec = findSpsCodec(payload);
+      decoder = new VideoDecoder({
+        output: frame => {
+          relayW = frame.displayWidth || frame.codedWidth || relayW;
+          relayH = frame.displayHeight || frame.codedHeight || relayH;
+          if (canvas.width !== relayW || canvas.height !== relayH) {
+            canvas.width = relayW;
+            canvas.height = relayH;
+          }
+          if (ctx) ctx.drawImage(frame, 0, 0, relayW, relayH);
+          frame.close();
+          relayFrames++;
+          if (relayFrames === 1) {
+            retryBtn.style.display = "none";
+            setStatus(`${hostLabel} • En vivo (Relay)`, "ok");
+            markStreamReadyOnce();
+          }
+        },
+        error: err => {
+          lastError = String(err && err.message || err);
+          try { if (decoder && decoder.state !== "closed") decoder.close(); } catch {}
+          decoder = null;
+        }
+      });
+      try {
+        decoder.configure({ codec: decoderCodec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+      } catch (e) {
+        try { decoder.configure({ codec: decoderCodec, optimizeForLatency: true }); } catch (e2) {
+          lastError = String(e2 && e2.message || e2);
+          return;
+        }
+      }
+    }
+    try {
+      decoder.decode(new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp: ptsUs,
+        data: payload
+      }));
+    } catch (e) {
+      lastError = String(e && e.message || e);
+    }
+  }
+
+  function countCand(bucket, str) {
+    if (!str) return;
+    if (/\.local\b/i.test(str) && "mdns" in bucket) bucket.mdns++;
+    if (/\btyp srflx\b/i.test(str)) bucket.srflx++;
+    else if (/\btyp relay\b/i.test(str)) bucket.relay++;
+    else if (/\btyp host\b/i.test(str)) bucket.host++;
+  }
+
+  function makePc() {
+    if (pc) { try { pc.close(); } catch {} }
+    pendingCandidates = [];
+    locCands = { host: 0, srflx: 0, relay: 0, mdns: 0 };
+    remCands = { host: 0, srflx: 0, relay: 0 };
+    remoteStream = new MediaStream();
+    video.srcObject = remoteStream;
+    pc = new RTCPeerConnection(ICE_CFG);
+    pc.ontrack = (ev) => {
+      try {
+        const track = ev.track;
+        if (track && !remoteStream.getTracks().some(t => t.id === track.id)) {
+          remoteStream.addTrack(track);
+        }
+        if (video.srcObject !== remoteStream) {
+          video.srcObject = remoteStream;
+        }
+        if (track && track.kind === "video") {
+          track.onunmute = () => {
+            video.play().catch(() => { video.muted = true; unmuteBtn.style.display = ""; video.play().catch(() => {}); });
+          };
+        }
+        const p = video.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {
+            video.muted = true;
+            unmuteBtn.style.display = "";
+            video.play().catch(() => {});
+          });
+        }
+      } catch (e) {
+        lastError = String(e && e.message || e);
+      }
+    };
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && ws && ws.readyState === 1) {
+        countCand(locCands, ev.candidate.candidate || "");
+        if (swarmParentId) {
+          ws.send(JSON.stringify({ type: "swarm-ice", to: swarmParentId, candidate: ev.candidate }));
+        } else if (hostId) {
+          ws.send(JSON.stringify({ type: "ice-candidate", to: hostId, candidate: ev.candidate }));
+        }
+      }
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (relayMode) return;
+      const ist = pc.iceConnectionState;
+      if (ist === "connected" || ist === "completed") {
+        if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
+        retryBtn.style.display = "none";
+        relayBtn.style.display = "none";
+        setStatus(swarmParentId ? `${hostLabel} • En vivo (Swarm)` : `${hostLabel} • En vivo`, "ok");
+        markStreamReadyOnce();
+      }
+      else if (ist === "checking") setStatus(`${hostLabel} • Conectando P2P…`);
+      else if (ist === "failed") {
+        if (strictP2p) {
+          retryBtn.style.display = "";
+          relayBtn.style.display = "";
+          hud.classList.add("open");
+          setStatus(`${hostLabel} • P2P falló (prueba Relay)`, "err");
+        } else {
+          activateRelayFallback("ice-failed");
+        }
+      }
+      else if (ist === "disconnected") { retryBtn.style.display = ""; relayBtn.style.display = ""; setStatus(`${hostLabel} • Reconectando P2P…`, "err"); }
+    };
+    pc.onconnectionstatechange = () => {
+      if (relayMode) return;
+      const st = pc.connectionState;
+      if (st === "connected") {
+        if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
+        retryBtn.style.display = "none";
+        relayBtn.style.display = "none";
+        setStatus(swarmParentId ? `${hostLabel} • En vivo (Swarm)` : `${hostLabel} • En vivo`, "ok");
+        markStreamReadyOnce();
+      }
+      else if (st === "failed") {
+        if (strictP2p) {
+          retryBtn.style.display = "";
+          relayBtn.style.display = "";
+          hud.classList.add("open");
+          setStatus(`${hostLabel} • P2P falló (prueba Relay)`, "err");
+        } else {
+          activateRelayFallback("conn-failed");
+        }
+      }
+      else if (st === "disconnected") { retryBtn.style.display = ""; relayBtn.style.display = ""; setStatus(`${hostLabel} • Reconectando P2P…`, "err"); }
+    };
+    return pc;
+  }
+
+  function startStats() {
+    if (statsTimer) clearInterval(statsTimer);
+    statsTimer = setInterval(async () => {
+      if (relayMode) {
+        const now = performance.now();
+        let fps = "—", mbps = "0.0";
+        if (relayPrevTs && now > relayPrevTs) {
+          const dt = (now - relayPrevTs) / 1000;
+          if (dt > 0) {
+            fps = Math.round((relayFrames - relayPrevFrames) / dt);
+            mbps = (((relayBytes - relayPrevBytes) * 8) / (dt * 1e6)).toFixed(2);
+          }
+        }
+        relayPrevFrames = relayFrames;
+        relayPrevBytes = relayBytes;
+        relayPrevTs = now;
+        hud.innerHTML =
+          `<div><span class="muted">Estado:</span> conectado (Relay HTTPS)</div>` +
+          `<div><span class="muted">Enlace:</span> Túnel Cloudflare + WebCodecs GPU</div>` +
+          (childPcs.size > 0 ? `<div><span class="muted">Compartiendo con:</span> ${childPcs.size} espectador${childPcs.size === 1 ? "" : "es"}</div>` : "") +
+          `<div><span class="muted">Vídeo:</span> ${relayW ? `${relayW}×${relayH}` : "—"} @ ${fps} fps (${decoderCodec || "H264"})</div>` +
+          `<div><span class="muted">Frames dec.:</span> ${relayFrames} • ${mbps} Mbps</div>` +
+          (lastError ? `<div style="color:#f87171"><span class="muted">Error:</span> ${lastError}</div>` : "");
+        return;
+      }
+      if (!pc) return;
+      try {
+        const rep = await pc.getStats();
+        let res = "—", fps = "—", codec = "—", loss = 0, rtt = "—", mode = "P2P", mbps = "0.0", framesDec = 0;
+        const codecs = {};
+        rep.forEach(s => { if (s.type === "codec") codecs[s.id] = (s.mimeType || "").split("/")[1] || "?"; });
+        rep.forEach(s => {
+          if (s.type === "inbound-rtp" && s.kind === "video") {
+            if (s.frameWidth) res = `${s.frameWidth}×${s.frameHeight}`;
+            if (s.codecId && codecs[s.codecId]) codec = codecs[s.codecId];
+            loss = s.packetsLost || 0;
+            framesDec = s.framesDecoded || 0;
+            if (prevTs && s.timestamp > prevTs) {
+              const dt = (s.timestamp - prevTs) / 1000;
+              if (dt > 0) {
+                if (s.bytesReceived != null) mbps = (((s.bytesReceived - prevBytes) * 8) / (dt * 1e6)).toFixed(2);
+                if (s.framesDecoded != null && prevFrames > 0) fps = Math.round((s.framesDecoded - prevFrames) / dt);
+              }
+            }
+            if (fps === "—" && s.framesPerSecond != null) fps = Math.round(s.framesPerSecond);
+            prevBytes = s.bytesReceived || 0;
+            prevFrames = s.framesDecoded || 0;
+            prevTs = s.timestamp || 0;
+          }
+          if (s.type === "candidate-pair" && s.state === "succeeded" && s.nominated) {
+            if (s.currentRoundTripTime != null) rtt = `${Math.round(s.currentRoundTripTime * 1000)} ms`;
+            const loc = rep.get(s.localCandidateId);
+            const rem = rep.get(s.remoteCandidateId);
+            if ((loc && loc.candidateType === "relay") || (rem && rem.candidateType === "relay")) mode = "Relay TURN";
+          }
+        });
+        const vTracks = remoteStream ? remoteStream.getVideoTracks().length : 0;
+        const aTracks = remoteStream ? remoteStream.getAudioTracks().length : 0;
+        const iceFailed = pc.connectionState === "failed" || pc.iceConnectionState === "failed";
+        const hint = iceFailed
+          ? (locCands.srflx === 0
+              ? `<div style="color:#fbbf24;margin-top:4px">Tu red/VPN bloquea UDP (0 srflx). Prueba a desactivar la VPN o cambiar de red.</div>`
+              : remCands.srflx === 0
+                ? `<div style="color:#fbbf24;margin-top:4px">El host no expuso IP pública STUN (srflx=0).</div>`
+                : `<div style="color:#fbbf24;margin-top:4px">NAT estricto / CGNAT detectado. Configura un servidor TURN o desactiva VPN.</div>`)
+          : "";
+        hud.innerHTML =
+          `<div><span class="muted">Estado:</span> ${pc.connectionState} / ICE: ${pc.iceConnectionState}</div>` +
+          `<div><span class="muted">Enlace:</span> ${swarmParentId ? `P2P Swarm (nivel ${swarmDepth})` : mode} (V:${vTracks} A:${aTracks})</div>` +
+          (childPcs.size > 0 ? `<div><span class="muted">Compartiendo con:</span> ${childPcs.size} espectador${childPcs.size === 1 ? "" : "es"}</div>` : "") +
+          `<div><span class="muted">ICE loc:</span> h:${locCands.host} s:${locCands.srflx} r:${locCands.relay}${locCands.mdns ? " (mDNS)" : ""}</div>` +
+          `<div><span class="muted">ICE rem:</span> h:${remCands.host} s:${remCands.srflx} r:${remCands.relay}</div>` +
+          `<div><span class="muted">Vídeo:</span> ${res} @ ${fps} fps (${codec})</div>` +
+          `<div><span class="muted">Frames dec.:</span> ${framesDec} • ${mbps} Mbps</div>` +
+          `<div><span class="muted">RTT / Loss:</span> ${rtt} / ${loss} pkts</div>` +
+          (lastError ? `<div style="color:#f87171"><span class="muted">Error:</span> ${lastError}</div>` : "") +
+          hint;
+      } catch {}
+    }, 1000);
+  }
+
+  function connect() {
+    if (!room || !token) { setStatus("Falta room/token en la URL", "err"); return; }
+    ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      setStatus("Sala conectada — esperando host…");
+      ws.send(JSON.stringify({ type: "codec-caps", codecs: detectVideoCodecs() }));
+      startStats();
+    };
+    ws.onmessage = async (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleRelayBinary(ev.data);
+        return;
+      }
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "relay-ready") {
+          setStatus(`${hostLabel} • Recibiendo Relay HTTPS…`);
+          return;
+        }
+        if (msg.type === "welcome") {
+          hostLabel = `${msg.hostName || "Host"} • ${msg.sourceTitle || "Pantalla"}`;
+          swarmParentId = msg.parentPeerId || null;
+          swarmDepth = msg.swarmDepth || 0;
+          setStatus(swarmParentId ? `${hostLabel} • Conectando Swarm…` : hostLabel);
+          const h = (msg.peers || []).find(p => p.role === "host");
+          if (h) hostId = h.peerId;
+        } else if (msg.type === "swarm-add-child" && msg.childId) {
+          addSwarmChild(msg.childId);
+        } else if (msg.type === "swarm-offer" && msg.from && msg.sdp) {
+          swarmParentId = msg.from;
+          setStatus(`${hostLabel} • Negociando Swarm…`);
+          const p = makePc();
+          remCands = { host: 0, srflx: 0, relay: 0 };
+          if (msg.sdp.sdp) {
+            for (const ln of String(msg.sdp.sdp).split(/\r?\n/)) {
+              if (ln.startsWith("a=candidate:")) countCand(remCands, ln);
+            }
+          }
+          await p.setRemoteDescription(msg.sdp);
+          const queued = pendingCandidates.splice(0, pendingCandidates.length);
+          for (const c of queued) {
+            await p.addIceCandidate(c).catch(() => {});
+          }
+          const ans = await p.createAnswer();
+          await p.setLocalDescription(ans);
+          ws.send(JSON.stringify({ type: "swarm-answer", to: msg.from, sdp: p.localDescription }));
+        } else if (msg.type === "swarm-answer" && msg.from && msg.sdp) {
+          const cpc = childPcs.get(msg.from);
+          if (cpc) await cpc.setRemoteDescription(msg.sdp).catch(() => {});
+        } else if (msg.type === "swarm-ice" && msg.from && msg.candidate) {
+          const cpc = childPcs.get(msg.from);
+          if (cpc && cpc.remoteDescription && cpc.remoteDescription.type) {
+            await cpc.addIceCandidate(msg.candidate).catch(() => {});
+          } else if (swarmParentId === msg.from && pc) {
+            countCand(remCands, msg.candidate.candidate || "");
+            if (pc.remoteDescription && pc.remoteDescription.type) {
+              await pc.addIceCandidate(msg.candidate).catch(() => {});
+            } else {
+              pendingCandidates.push(msg.candidate);
+            }
+          }
+        } else if (msg.type === "swarm-parent-left") {
+          setStatus(`${hostLabel} • Reubicando en malla P2P…`);
+          streamReadySent = false;
+          swarmParentId = null;
+          if (pc) { try { pc.close(); } catch {} pc = null; }
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: "swarm-reattach" }));
+          }
+        } else if (msg.type === "swarm-attached") {
+          swarmParentId = msg.parentPeerId || null;
+          swarmDepth = msg.swarmDepth || 0;
+          setStatus(swarmParentId ? `${hostLabel} • Conectando Swarm…` : `${hostLabel} • Conectando P2P…`);
+        } else if (msg.type === "peer-left" && msg.peerId) {
+          closeSwarmChild(msg.peerId);
+        } else if (msg.type === "offer") {
+          hostId = msg.from;
+          setStatus(`${hostLabel} • Negociando…`);
+          if (msg.sdp && msg.sdp.sdp) {
+            for (const ln of String(msg.sdp.sdp).split(/\r?\n/)) {
+              if (ln.startsWith("a=candidate:")) countCand(remCands, ln);
+            }
+          }
+          const p = makePc();
+          // Preserve remote candidates parsed from the offer SDP
+          remCands = { host: 0, srflx: 0, relay: 0 };
+          if (msg.sdp && msg.sdp.sdp) {
+            for (const ln of String(msg.sdp.sdp).split(/\r?\n/)) {
+              if (ln.startsWith("a=candidate:")) countCand(remCands, ln);
+            }
+          }
+          await p.setRemoteDescription(msg.sdp);
+          const queued = pendingCandidates.splice(0, pendingCandidates.length);
+          for (const c of queued) {
+            await p.addIceCandidate(c).catch(() => {});
+          }
+          const ans = await p.createAnswer();
+          await p.setLocalDescription(ans);
+          ws.send(JSON.stringify({ type: "answer", to: hostId, sdp: p.localDescription }));
+          // ALWAYS prioritize direct P2P UDP (str0m)! Only reveal manual Relay button after 6s,
+          // and NEVER kill a live ICE negotiation early (auto-relay only triggers if ICE truly hits 'failed' in non-strict mode).
+          if (relayWatchdog) clearTimeout(relayWatchdog);
+          relayWatchdog = setTimeout(() => {
+            if (!relayMode && (!pc || (pc.iceConnectionState !== "connected" && pc.iceConnectionState !== "completed"))) {
+              relayBtn.style.display = "";
+              hud.classList.add("open");
+            }
+          }, 6000);
+        } else if (msg.type === "ice-candidate" && pc && msg.candidate) {
+          countCand(remCands, msg.candidate.candidate || "");
+          if (pc.remoteDescription && pc.remoteDescription.type) {
+            await pc.addIceCandidate(msg.candidate).catch(() => {});
+          } else {
+            pendingCandidates.push(msg.candidate);
+          }
+        } else if (msg.type === "room-closed") {
+          setStatus(msg.reason || "Transmisión finalizada", "err");
+          if (pc) pc.close();
+          for (const cpc of childPcs.values()) { try { cpc.close(); } catch {} }
+          childPcs.clear();
+        }
+      } catch (e) {
+        lastError = String(e && e.message || e);
+        setStatus(`Error WebRTC: ${lastError}`, "err");
+        hud.classList.add("open");
+      }
+    };
+    ws.onerror = () => { lastError = "Error WebSocket"; };
+    ws.onclose = () => setStatus("Desconectado", "err");
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>
+"#;

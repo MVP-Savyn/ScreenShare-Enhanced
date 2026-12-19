@@ -1,0 +1,2373 @@
+import { copyWithToast, getCurrentChannel, sendMessage } from "@utils/discord";
+import definePlugin from "@utils/types";
+import { showToast, UserStore } from "@webpack/common";
+import { settings } from "./settings.ts";
+import "./styles.css";
+import type { AudioTarget, NativeCaptureSource, RoomInfo, ShareProfile, StreamStats } from "./types.ts";
+import { ScreenShareHostSession } from "./webrtc/peerHost.ts";
+import { createWasapiAudioTrack, type WasapiTrackHandle } from "./webrtc/wasapiAudio.ts";
+
+const getNative = () => window.VencordNative?.pluginHelpers?.ScreenShareEnhanced;
+const getRestAPI = () => (window as any).Vencord?.Webpack?.Common?.RestAPI;
+
+// Crisp even-odd SVG: rounded monitor + stand with curved share arrow cleanly CUT OUT in the middle
+const SHARE_MONITOR_CUTOUT_SVG = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+  <path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"
+    d="M4 3C2.895 3 2 3.895 2 5v10c0 1.105.895 2 2 2h6.8v1.8H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-2.8V17H20c1.105 0 2-.895 2-2V5c0-1.105-.895-2-2-2H4Zm8.55 3.65a.65.65 0 0 1 1.1-.46l3.05 3.05a.65.65 0 0 1 0 .92l-3.05 3.05a.65.65 0 0 1-1.1-.46v-1.48c-2.3.14-3.85.94-4.95 2.48-.12.16-.38.07-.37-.14.12-3.02 2.02-5.1 5.32-5.48V6.65Z"/>
+</svg>`;
+
+const APPS_ICON_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5Zm2 2v8h12V7H6Z"/><path d="M2 18.5a1 1 0 0 1 1-1h18a1 1 0 1 1 0 2H3a1 1 0 0 1-1-1Z"/></svg>`;
+const MONITOR_ICON_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 3a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7v2H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3v-2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H4Z"/></svg>`;
+const CAMERA_ICON_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-1.5l4.4 2.75A1 1 0 0 0 22 16.4V7.6a1 1 0 0 0-1.6-.85L16 9.5V8a2 2 0 0 0-2-2H4Z"/></svg>`;
+const GEAR_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>`;
+const STOP_SCREEN_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 3a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7v1.5H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3V18h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H4Zm5.7 4.7L12 10l2.3-2.3a1 1 0 1 1 1.4 1.4L13.4 11.4l2.3 2.3a1 1 0 1 1-1.4 1.4L12 12.8l-2.3 2.3a1 1 0 1 1-1.4-1.4l2.3-2.3-2.3-2.3a1 1 0 0 1 1.4-1.4Z"/></svg>`;
+const EYE_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`;
+const SSE_RPC_APP_ID = "1026525568344264724";
+const SSE_RPC_SOCKET_ID = "ScreenShareEnhanced";
+
+type StreamMode = "game" | "screen" | "custom";
+type PickerTab = "apps" | "screens" | "devices";
+type FpsOption = 15 | 30 | 60 | 80 | 120;
+
+interface BitratePreset {
+    id: string;
+    label: string;
+    bps: number; // 0 = auto
+    valueText: string;
+}
+
+const BITRATE_PRESETS: BitratePreset[] = [
+    { id: "auto", label: "Automático", bps: 0, valueText: "Auto" },
+    { id: "saver", label: "Ahorro", bps: 4_000_000, valueText: "4 Mbps" },
+    { id: "standard", label: "Estándar", bps: 8_000_000, valueText: "8 Mbps" },
+    { id: "cinema", label: "Cine", bps: 12_000_000, valueText: "12 Mbps" },
+    { id: "gameplay", label: "Gameplay", bps: 18_000_000, valueText: "18 Mbps" },
+    { id: "extreme", label: "Extremo", bps: 25_000_000, valueText: "25 Mbps" },
+    { id: "unlimited", label: "Máximo", bps: 40_000_000, valueText: "40 Mbps" }
+];
+
+interface StreamConfig {
+    mode: StreamMode;
+    height: 720 | 1080 | 1440 | 2160;
+    fps: FpsOption;
+    bitrateId: string;
+    muted: boolean;
+}
+
+const currentConfig: StreamConfig = {
+    mode: "custom",
+    height: 1080,
+    fps: 60,
+    bitrateId: "auto",
+    muted: false
+};
+
+let detectedMaxRefreshHz = 60;
+
+function configToProfile(cfg: StreamConfig): ShareProfile {
+    const height = cfg.mode === "game" ? 1440 : cfg.mode === "screen" ? 1440 : cfg.height;
+    const width = Math.round((height * 16) / 9);
+    const desiredFps = cfg.mode === "game" ? 60 : cfg.mode === "screen" ? 15 : cfg.fps;
+    const fps = Math.min(desiredFps, detectedMaxRefreshHz > 0 ? detectedMaxRefreshHz : 60);
+    const isDetail = cfg.mode === "screen" || fps <= 15;
+
+    const autoBitrateBps = isDetail
+        ? 10_000_000
+        : height >= 2160
+            ? 24_000_000
+            : height >= 1440
+                ? (fps >= 60 ? 18_000_000 : 12_000_000)
+                : height >= 1080
+                    ? (fps >= 80 ? 18_000_000 : fps >= 60 ? 12_000_000 : 8_000_000)
+                    : 5_000_000;
+
+    const preset = BITRATE_PRESETS.find(b => b.id === cfg.bitrateId);
+    const maxBitrateBps = preset && preset.bps > 0 ? preset.bps : autoBitrateBps;
+    const minBitrateBps = Math.round(maxBitrateBps * 0.5);
+    const label = cfg.mode === "game" ? "Juegos" : cfg.mode === "screen" ? "Compartir pantalla" : "Personalizados";
+
+    return {
+        id: cfg.mode === "game" ? "game" : cfg.mode === "screen" ? "text" : "auto",
+        label,
+        subtitle: `${height === 2160 ? "Fuente" : `${height}p`} • ${fps}fps`,
+        width,
+        height,
+        fps,
+        maxBitrateBps,
+        minBitrateBps,
+        opusBitrateBps: 192_000,
+        contentHint: isDetail ? "detail" : "motion",
+        degradationPreference: isDetail ? "maintain-resolution" : "maintain-framerate"
+    };
+}
+
+interface ActiveShareState {
+    starting: boolean;
+    startedAtMs: number;
+    voiceChannelId: string | null;
+    guildId: string | null;
+    isDmCall: boolean;
+    stream: MediaStream | null;
+    nativeGpuMode: boolean;
+    nativeStatsTimer: number | null;
+    previewThumbUrl?: string;
+    source: NativeCaptureSource | null;
+    deviceId?: string;
+    room: RoomInfo | null;
+    sourceTitle: string;
+    channelName: string;
+    channelPath: string;
+    hostName: string;
+    audioMode: string;
+    status: string;
+    stats: StreamStats | null;
+    hostSession: ScreenShareHostSession | null;
+    wasapiHandle: WasapiTrackHandle | null;
+    audioTrack: MediaStreamTrack | null;
+    watchdogTimer: number | null;
+    recovering: boolean;
+}
+
+const inviteMessages: Array<{ channelId: string; messageId: string }> = [];
+
+let activeShare: ActiveShareState | null = null;
+let startSeq = 0;
+let rpcActive = false;
+let rpcLastKey = "";
+let overlayRoot: HTMLElement | null = null;
+let overlayVideoEl: HTMLVideoElement | null = null;
+let overlayStatsEl: HTMLElement | null = null;
+let overlayResFpsEl: HTMLElement | null = null;
+let overlayViewersCountEl: HTMLElement | null = null;
+let overlayViewersPopEl: HTMLElement | null = null;
+let overlayWarnEl: HTMLElement | null = null;
+let activeMenuCleanup: (() => void) | null = null;
+let pickerModalRoot: HTMLElement | null = null;
+let pickerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
+let focusCleanup: (() => void) | null = null;
+let domObserver: MutationObserver | null = null;
+let domSyncTimer: number | null = null;
+
+let pipLeft = Math.max(24, window.innerWidth - 452);
+let pipTop = Math.max(24, window.innerHeight - 280);
+let pipWidth = 420;
+
+async function deleteInviteMessages(): Promise<void> {
+    if (!inviteMessages.length) return;
+    const toDelete = inviteMessages.splice(0, inviteMessages.length);
+    const RestAPI = getRestAPI();
+    if (!RestAPI?.del) return;
+    for (const msg of toDelete) {
+        try {
+            await RestAPI.del({ url: `/channels/${msg.channelId}/messages/${msg.messageId}` });
+        } catch {}
+    }
+}
+
+function buildLocalWatchUrl(room?: RoomInfo | null): string | undefined {
+    if (!room) return undefined;
+    const baseWs = room.lanWsUrl || room.localWsUrl;
+    if (!baseWs) return undefined;
+    try {
+        const u = new URL(baseWs);
+        const proto = u.protocol === "wss:" ? "https:" : "http:";
+        return `${proto}//${u.host}/watch?room=${encodeURIComponent(room.roomId)}&token=${encodeURIComponent(room.joinToken)}`;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The daemon already verifies Cloudflare Quick Tunnel DNS (via DoH, avoiding OS negative caching)
+ * and `/health` before returning `room.watchUrl`. Avoid spamming premature browser `fetch()` calls
+ * that could poison Chromium/Windows DNS cache with NXDOMAIN.
+ */
+async function waitForUrlReady(url: string): Promise<void> {
+    if (!/^https:\/\/.*trycloudflare\.com/i.test(url)) return;
+    await new Promise(r => window.setTimeout(r, 250));
+}
+
+/**
+ * Sends a SINGLE clean invite message `[Ver pantalla de <user>](url)`.
+ * Discord automatically generates the single golden-bar OpenGraph embed with the blurred `/preview.jpg`
+ * for EVERYONE (with or without the plugin) — no duplicate file attachment uploaded!
+ */
+async function postFormattedInvite(
+    channelId: string,
+    labelText: string,
+    watchUrl: string
+): Promise<void> {
+    await waitForUrlReady(watchUrl);
+    const content = `[${labelText}](${watchUrl})`;
+    const RestAPI = getRestAPI();
+    if (!RestAPI?.post) {
+        await sendMessage(channelId, { content });
+        return;
+    }
+
+    try {
+        const nonce = String((BigInt(Date.now()) - 1420070400000n) << 22n);
+        const postRes: any = await RestAPI.post({
+            url: `/channels/${channelId}/messages`,
+            body: {
+                channel_id: channelId,
+                content,
+                nonce,
+                sticker_ids: [],
+                type: 0
+            }
+        });
+        const msgId = postRes?.body?.id ? String(postRes.body.id) : null;
+        if (msgId) {
+            inviteMessages.push({ channelId, messageId: msgId });
+        }
+    } catch (err) {
+        console.warn("[ScreenShareEnhanced] Error publicando enlace en chat:", err);
+        try { await sendMessage(channelId, { content }); } catch {}
+    }
+}
+
+function closeActiveMenu() {
+    if (activeMenuCleanup) {
+        activeMenuCleanup();
+        activeMenuCleanup = null;
+    }
+}
+
+/* === Exact Discord-Clone Nested Settings Menu (Golden Radios + Bitrate + 80fps + Hz Lock) === */
+function openSettingsMenu(
+    anchorEl: HTMLElement,
+    onConfigChanged: () => void,
+    extras?: { loopbackOk?: boolean; watchUrl?: string; localWatchUrl?: string }
+) {
+    if (activeMenuCleanup) {
+        closeActiveMenu();
+        return;
+    }
+
+    const menu = document.createElement("div");
+    menu.className = "sse-menu";
+    menu.addEventListener("click", e => e.stopPropagation());
+    menu.addEventListener("mousedown", e => e.stopPropagation());
+
+    let openSubmenu: HTMLElement | null = null;
+    const closeSubmenu = () => {
+        if (openSubmenu) {
+            openSubmenu.remove();
+            openSubmenu = null;
+        }
+    };
+
+    const showSubmenu = (
+        parentItem: HTMLElement,
+        items: Array<{ label: string; value?: string; checked?: boolean; disabled?: boolean; onClick: () => void }>
+    ) => {
+        closeSubmenu();
+        const sub = document.createElement("div");
+        sub.className = "sse-submenu";
+        sub.addEventListener("click", e => e.stopPropagation());
+        sub.addEventListener("mousedown", e => e.stopPropagation());
+        for (const it of items) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "sse-menu-item";
+            btn.disabled = Boolean(it.disabled);
+            const lbl = document.createElement("span");
+            lbl.textContent = it.label;
+            btn.appendChild(lbl);
+            if (it.value) {
+                const val = document.createElement("span");
+                val.className = "sse-menu-value";
+                val.textContent = it.value;
+                btn.appendChild(val);
+            }
+            if (it.checked !== undefined) {
+                const radio = document.createElement("span");
+                radio.className = `sse-radio${it.checked ? " checked" : ""}`;
+                btn.appendChild(radio);
+            }
+            btn.onclick = () => {
+                if (it.disabled) return;
+                it.onClick();
+                renderMenu();
+                onConfigChanged();
+            };
+            sub.appendChild(btn);
+        }
+        document.body.appendChild(sub);
+
+        const rect = parentItem.getBoundingClientRect();
+        const subW = sub.offsetWidth || 220;
+        const subH = sub.offsetHeight || 190;
+        const left = rect.left - subW - 6 >= 8 ? rect.left - subW - 6 : rect.right + 6;
+        const top = Math.min(Math.max(8, rect.top), window.innerHeight - subH - 8);
+        sub.style.left = `${left}px`;
+        sub.style.top = `${top}px`;
+        openSubmenu = sub;
+    };
+
+    const positionMenu = () => {
+        const rect = anchorEl.getBoundingClientRect();
+        const mw = menu.offsetWidth || 280;
+        const mh = menu.offsetHeight || 340;
+        const left = Math.min(Math.max(8, rect.right - mw), window.innerWidth - mw - 8);
+        const top = rect.top - mh - 10 >= 8 ? rect.top - mh - 10 : Math.min(rect.bottom + 8, window.innerHeight - mh - 8);
+        menu.style.left = `${left}px`;
+        menu.style.top = `${top}px`;
+    };
+
+    const makeModeItem = (mode: StreamMode, title: string, desc?: string) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sse-menu-item";
+        const text = document.createElement("div");
+        text.className = "sse-menu-text";
+        const strong = document.createElement("span");
+        strong.textContent = title;
+        text.appendChild(strong);
+        if (desc) {
+            const sub = document.createElement("span");
+            sub.className = "sse-menu-sub";
+            sub.textContent = desc;
+            text.appendChild(sub);
+        }
+        const radio = document.createElement("span");
+        radio.className = `sse-radio${currentConfig.mode === mode ? " checked" : ""}`;
+        btn.append(text, radio);
+        btn.onclick = () => {
+            currentConfig.mode = mode;
+            if (mode === "game") {
+                currentConfig.height = 1440;
+                currentConfig.fps = 60;
+            } else if (mode === "screen") {
+                currentConfig.height = 1440;
+                currentConfig.fps = 15;
+            }
+            closeSubmenu();
+            renderMenu();
+            onConfigChanged();
+        };
+        btn.onmouseenter = closeSubmenu;
+        return btn;
+    };
+
+    const renderMenu = () => {
+        closeSubmenu();
+        menu.innerHTML = "";
+
+        const hdr = document.createElement("div");
+        hdr.className = "sse-menu-header";
+        hdr.textContent = "Modo de transmisión";
+        menu.append(
+            hdr,
+            makeModeItem("game", "Juegos", "Vídeo más fluido (1440p, 60 FPS)"),
+            makeModeItem("screen", "Compartir pantalla", "Texto más claro (Fuente, 15 FPS)"),
+            makeModeItem("custom", "Personalizados")
+        );
+
+        const sep1 = document.createElement("div");
+        sep1.className = "sse-menu-sep";
+        menu.appendChild(sep1);
+
+        // Resolution submenu
+        const resItem = document.createElement("button");
+        resItem.type = "button";
+        resItem.className = "sse-menu-item";
+        resItem.innerHTML = `<span>Resolución de la pantalla</span><span>›</span>`;
+        const openRes = () => showSubmenu(resItem, [
+            { label: "720p", checked: currentConfig.height === 720, onClick: () => { currentConfig.mode = "custom"; currentConfig.height = 720; } },
+            { label: "1080p", checked: currentConfig.height === 1080, onClick: () => { currentConfig.mode = "custom"; currentConfig.height = 1080; } },
+            { label: "1440p", checked: currentConfig.height === 1440, onClick: () => { currentConfig.mode = "custom"; currentConfig.height = 1440; } },
+            { label: "Fuente (4K)", checked: currentConfig.height === 2160, onClick: () => { currentConfig.mode = "custom"; currentConfig.height = 2160; } }
+        ]);
+        resItem.onmouseenter = openRes;
+        resItem.onclick = openRes;
+
+        // Frame rate submenu (includes 80 FPS + locks unsupported rates above detected monitor Hz!)
+        const fpsItem = document.createElement("button");
+        fpsItem.type = "button";
+        fpsItem.className = "sse-menu-item";
+        fpsItem.innerHTML = `<span>Tasa de fotogramas</span><span>›</span>`;
+        const maxHz = detectedMaxRefreshHz > 0 ? detectedMaxRefreshHz : 60;
+        const fpsOptions: FpsOption[] = [15, 30, 60, 80, 120];
+        const openFps = () => showSubmenu(
+            fpsItem,
+            fpsOptions.map(f => {
+                const unsupported = f > maxHz;
+                return {
+                    label: `${f} FPS`,
+                    value: unsupported ? `Máx ${maxHz} Hz` : undefined,
+                    checked: !unsupported && currentConfig.fps === f,
+                    disabled: unsupported,
+                    onClick: () => { currentConfig.mode = "custom"; currentConfig.fps = f; }
+                };
+            })
+        );
+        fpsItem.onmouseenter = openFps;
+        fpsItem.onclick = openFps;
+
+        // Bitrate submenu (Automático first + labelled presets with value on the right!)
+        const brItem = document.createElement("button");
+        brItem.type = "button";
+        brItem.className = "sse-menu-item";
+        brItem.innerHTML = `<span>Tasa de bits (Bitrate)</span><span>›</span>`;
+        const openBr = () => showSubmenu(
+            brItem,
+            BITRATE_PRESETS.map(b => ({
+                label: b.label,
+                value: b.valueText,
+                checked: currentConfig.bitrateId === b.id,
+                onClick: () => { currentConfig.bitrateId = b.id; }
+            }))
+        );
+        brItem.onmouseenter = openBr;
+        brItem.onclick = openBr;
+
+        menu.append(resItem, fpsItem, brItem);
+
+        const sep2 = document.createElement("div");
+        sep2.className = "sse-menu-sep";
+        menu.appendChild(sep2);
+
+        const muteItem = document.createElement("button");
+        muteItem.type = "button";
+        muteItem.className = "sse-menu-item";
+        const muteLbl = document.createElement("span");
+        muteLbl.textContent = "Silenciar audio de transmisión";
+        const check = document.createElement("span");
+        check.className = `sse-check${currentConfig.muted ? " checked" : ""}`;
+        check.textContent = currentConfig.muted ? "✓" : "";
+        muteItem.append(muteLbl, check);
+        muteItem.onmouseenter = closeSubmenu;
+        muteItem.onclick = () => {
+            currentConfig.muted = !currentConfig.muted;
+            if (activeShare?.audioTrack) {
+                activeShare.audioTrack.enabled = !currentConfig.muted;
+            }
+            renderMenu();
+            onConfigChanged();
+        };
+
+        const advItem = document.createElement("button");
+        advItem.type = "button";
+        advItem.className = "sse-menu-item";
+        advItem.innerHTML = `<span>Avanzado</span><span>›</span>`;
+        const openAdv = () => showSubmenu(advItem, [
+            ...(extras?.watchUrl ? [{
+                label: "Copiar enlace de sala",
+                onClick: () => copyWithToast(extras.watchUrl!, "Enlace copiado")
+            }] : []),
+            ...(extras?.localWatchUrl && extras.localWatchUrl !== extras.watchUrl ? [{
+                label: "Copiar enlace local (LAN)",
+                onClick: () => copyWithToast(extras.localWatchUrl!, "Enlace local copiado")
+            }] : []),
+            {
+                label: "Publicar vista previa en chat",
+                checked: Boolean(settings.store.postInviteToChat),
+                onClick: () => { settings.store.postInviteToChat = !settings.store.postInviteToChat; }
+            },
+            {
+                label: "Mostrar stats en hover",
+                checked: Boolean(settings.store.showStatsHud),
+                onClick: () => {
+                    settings.store.showStatsHud = !settings.store.showStatsHud;
+                    if (overlayStatsEl) overlayStatsEl.style.display = settings.store.showStatsHud ? "inline-flex" : "none";
+                }
+            },
+            {
+                label: extras?.loopbackOk === false ? "Loopback estándar" : "Audio WASAPI sin eco",
+                checked: true,
+                onClick: () => {}
+            }
+        ]);
+        advItem.onmouseenter = openAdv;
+        advItem.onclick = openAdv;
+
+        menu.append(muteItem, advItem);
+        positionMenu();
+    };
+
+    document.body.appendChild(menu);
+    anchorEl.classList.add("open");
+    overlayRoot?.classList.add("menu-open");
+    renderMenu();
+
+    const onOutside = (ev: MouseEvent) => {
+        if (!menu.contains(ev.target as Node) && !anchorEl.contains(ev.target as Node) && (!openSubmenu || !openSubmenu.contains(ev.target as Node))) {
+            closeActiveMenu();
+        }
+    };
+    window.setTimeout(() => document.addEventListener("mousedown", onOutside, true), 0);
+
+    activeMenuCleanup = () => {
+        document.removeEventListener("mousedown", onOutside, true);
+        closeSubmenu();
+        menu.remove();
+        anchorEl.classList.remove("open");
+        overlayRoot?.classList.remove("menu-open");
+    };
+}
+
+function buildIceServers(): RTCIceServer[] {
+    const servers: RTCIceServer[] = [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun.cloudflare.com:3478" }
+    ];
+    const turnUrl = String(settings.store.customTurnUrl || "").trim();
+    if (turnUrl) {
+        const entry: RTCIceServer = { urls: turnUrl };
+        const u = String(settings.store.customTurnUser || "").trim();
+        const p = String(settings.store.customTurnPass || "").trim();
+        if (u) entry.username = u;
+        if (p) entry.credential = p;
+        servers.push(entry);
+    }
+    return servers;
+}
+
+function syncVoiceCallButtonLiveState() {
+    const btns = document.querySelectorAll<HTMLButtonElement>("[data-sse-call-btn]");
+    for (const btn of btns) {
+        btn.classList.toggle("live", Boolean(activeShare));
+        const dot = btn.querySelector<HTMLElement>(".sse-live-dot");
+        if (dot) dot.style.display = activeShare ? "block" : "none";
+    }
+}
+
+async function acquireCaptureStream(
+    source: NativeCaptureSource | null,
+    profile: ShareProfile,
+    deviceId?: string
+): Promise<MediaStream> {
+    if (deviceId) {
+        return navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+                deviceId: { exact: deviceId },
+                width: { ideal: profile.width },
+                height: { ideal: profile.height },
+                frameRate: { ideal: profile.fps, max: profile.fps }
+            }
+        });
+    }
+    if (!source) {
+        throw new Error("Selecciona una fuente para transmitir.");
+    }
+    // Never pass brittle minFrameRate on desktopCapturer — it throws OverconstrainedError on 60 Hz or fullscreen transitions!
+    const videoConstraints: any = {
+        mandatory: {
+            chromeMediaSource: "desktop",
+            chromeMediaSourceId: source.electronSourceId || source.id,
+            maxWidth: profile.width,
+            maxHeight: profile.height,
+            maxFrameRate: profile.fps
+        }
+    };
+    try {
+        return await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+    } catch {
+        // Fallback without resolution/fps cap so capture always recovers cleanly on any GPU/Hz
+        return navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+                mandatory: {
+                    chromeMediaSource: "desktop",
+                    chromeMediaSourceId: source.electronSourceId || source.id
+                }
+            } as any
+        });
+    }
+}
+
+/**
+ * Destructively blurs a preview image so text is completely unreadable and unrecoverable:
+ * 1) Downscales to ~48px wide (destroys high-frequency glyph detail).
+ * 2) Upscales back to 640px wide with a heavy canvas blur filter and oversized draw rect (no dark border).
+ */
+function blurImageDataUrl(dataUrl: string): Promise<string> {
+    return new Promise(resolve => {
+        try {
+            const img = new Image();
+            img.onload = () => {
+                try {
+                    const iw = img.naturalWidth || img.width || 640;
+                    const ih = img.naturalHeight || img.height || 360;
+                    const aspect = ih / iw;
+
+                    // Pass 1: moderate downscale blurs text while keeping UI/game shapes softly recognizable
+                    const tinyW = 104;
+                    const tinyH = Math.max(48, Math.round(tinyW * aspect));
+                    const tinyCanvas = document.createElement("canvas");
+                    tinyCanvas.width = tinyW;
+                    tinyCanvas.height = tinyH;
+                    const tctx = tinyCanvas.getContext("2d");
+                    if (!tctx) { resolve(dataUrl); return; }
+                    tctx.imageSmoothingEnabled = true;
+                    tctx.imageSmoothingQuality = "high";
+                    tctx.drawImage(img, 0, 0, tinyW, tinyH);
+
+                    // Pass 2: upscale with balanced blur (oversized draw avoids dark vignette edges)
+                    const outW = 640;
+                    const outH = Math.max(180, Math.round(outW * aspect));
+                    const outCanvas = document.createElement("canvas");
+                    outCanvas.width = outW;
+                    outCanvas.height = outH;
+                    const octx = outCanvas.getContext("2d");
+                    if (!octx) { resolve(dataUrl); return; }
+                    octx.imageSmoothingEnabled = true;
+                    octx.imageSmoothingQuality = "high";
+                    const pad = 16;
+                    octx.filter = "blur(8px)";
+                    octx.drawImage(tinyCanvas, -pad, -pad, outW + pad * 2, outH + pad * 2);
+                    octx.filter = "none";
+                    // Subtle warm-dark glass tint matching Discord chat aesthetic
+                    octx.fillStyle = "rgba(8, 10, 16, 0.22)";
+                    octx.fillRect(0, 0, outW, outH);
+
+                    // Bake a sleek translucent black + metallic gold circular Play button right in the center
+                    const cx = outW / 2;
+                    const cy = outH / 2;
+                    const r = Math.max(32, Math.round(Math.min(outW, outH) * 0.13));
+
+                    // Soft golden outer glow
+                    octx.save();
+                    octx.shadowColor = "rgba(245, 197, 66, 0.52)";
+                    octx.shadowBlur = 24;
+                    octx.beginPath();
+                    octx.arc(cx, cy, r, 0, Math.PI * 2);
+                    octx.fillStyle = "rgba(0, 0, 0, 0.72)";
+                    octx.fill();
+                    octx.restore();
+
+                    // Metallic gold ring
+                    octx.beginPath();
+                    octx.arc(cx, cy, r, 0, Math.PI * 2);
+                    octx.lineWidth = 3;
+                    const ringGrad = octx.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
+                    ringGrad.addColorStop(0, "#ffe494");
+                    ringGrad.addColorStop(0.5, "#f5c542");
+                    ringGrad.addColorStop(1, "#b8790f");
+                    octx.strokeStyle = ringGrad;
+                    octx.stroke();
+
+                    // Crisp centered Play triangle (nudged slightly right for optical balance)
+                    const triSize = r * 0.52;
+                    const ox = cx + r * 0.08;
+                    octx.beginPath();
+                    octx.moveTo(ox - triSize * 0.72, cy - triSize * 0.92);
+                    octx.lineTo(ox + triSize * 0.98, cy);
+                    octx.lineTo(ox - triSize * 0.72, cy + triSize * 0.92);
+                    octx.closePath();
+                    octx.fillStyle = "#ffe08a";
+                    octx.fill();
+
+                    resolve(outCanvas.toDataURL("image/jpeg", 0.82));
+                } catch {
+                    resolve(dataUrl);
+                }
+            };
+            img.onerror = () => resolve(dataUrl);
+            img.src = dataUrl;
+        } catch {
+            resolve(dataUrl);
+        }
+    });
+}
+
+function captureStreamSnapshotDataUrl(stream: MediaStream): Promise<string | null> {
+    return new Promise(resolve => {
+        try {
+            const v = document.createElement("video");
+            v.muted = true;
+            v.playsInline = true;
+            v.srcObject = stream;
+            const timer = window.setTimeout(() => { v.srcObject = null; resolve(null); }, 1500);
+            v.onloadeddata = () => {
+                window.clearTimeout(timer);
+                try {
+                    const canvas = document.createElement("canvas");
+                    const tw = Math.min(960, v.videoWidth || 640);
+                    const th = Math.round(tw * ((v.videoHeight || 360) / (v.videoWidth || 640)));
+                    canvas.width = tw;
+                    canvas.height = th;
+                    const ctx = canvas.getContext("2d");
+                    ctx?.drawImage(v, 0, 0, tw, th);
+                    const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
+                    v.srcObject = null;
+                    resolve(dataUrl);
+                } catch {
+                    v.srcObject = null;
+                    resolve(null);
+                }
+            };
+            v.play().catch(() => {});
+        } catch {
+            resolve(null);
+        }
+    });
+}
+
+function applyLiveConfigToActiveShare() {
+    if (!activeShare) return;
+    const p = configToProfile(currentConfig);
+    if (activeShare.nativeGpuMode) {
+        const native = getNative();
+        if (native?.updateNativeStreamConfig) {
+            void native.updateNativeStreamConfig({
+                width: p.width,
+                height: p.height,
+                fps: p.fps,
+                bitrateBps: p.maxBitrateBps
+            }).catch(() => {});
+        }
+        if (activeShare.stats) {
+            activeShare.stats = {
+                ...activeShare.stats,
+                width: p.width,
+                height: p.height,
+                fps: p.fps
+            };
+        }
+        updateOverlayStats();
+        return;
+    }
+    const vTrack = activeShare.stream?.getVideoTracks()[0];
+    if (vTrack) {
+        void vTrack.applyConstraints({
+            width: { ideal: p.width, max: p.width },
+            height: { ideal: p.height, max: p.height },
+            frameRate: { ideal: p.fps, max: p.fps }
+        }).catch(() => {});
+    }
+    void activeShare.hostSession?.updateProfile(p);
+    updateOverlayStats();
+}
+
+function getFluxDispatcher(): { dispatch?: (action: any) => void } | null {
+    const w = window as any;
+    return w.Vencord?.Webpack?.Common?.FluxDispatcher || null;
+}
+
+/**
+ * Resolves the voice/DM call channel the user is actually connected to (works for server voice,
+ * 1:1 DMs, and Group DMs — even if the user is currently viewing a different text channel!).
+ */
+function getActiveVoiceChannel(): { id: string; name: string; guildId: string | null; isDm: boolean; path: string } | null {
+    try {
+        const SelectedChannelStore = getCommonStore("SelectedChannelStore");
+        const ChannelStore = getCommonStore("ChannelStore");
+        const voiceId: string | null = SelectedChannelStore?.getVoiceChannelId?.() || null;
+        if (voiceId) {
+            const vc = ChannelStore?.getChannel?.(voiceId);
+            if (vc) {
+                const isDm = vc.type === 1 || vc.type === 3 || !vc.guild_id;
+                const guildId = isDm ? null : String(vc.guild_id);
+                const name = vc.name || (vc.type === 1 ? "Llamada directa" : vc.type === 3 ? "Llamada grupal" : "Llamada");
+                const path = guildId ? `/channels/${guildId}/${vc.id}` : `/channels/@me/${vc.id}`;
+                return { id: String(vc.id), name, guildId, isDm, path };
+            }
+        }
+    } catch {}
+
+    const ch: any = getCurrentChannel();
+    if (!ch?.id) return null;
+    const isDm = ch.type === 1 || ch.type === 3 || !ch.guild_id;
+    const guildId = isDm ? null : String(ch.guild_id);
+    const name = ch.name || (ch.type === 1 ? "Llamada directa" : ch.type === 3 ? "Llamada grupal" : "Llamada");
+    const path = guildId ? `/channels/${guildId}/${ch.id}` : `/channels/@me/${ch.id}`;
+    return { id: String(ch.id), name, guildId, isDm, path };
+}
+
+function clearRichPresence() {
+    if (!rpcActive) return;
+    rpcActive = false;
+    rpcLastKey = "";
+    try {
+        getFluxDispatcher()?.dispatch?.({
+            type: "LOCAL_ACTIVITY_UPDATE",
+            activity: null,
+            socketId: SSE_RPC_SOCKET_ID
+        });
+    } catch {}
+}
+
+function updateRichPresence(state: ActiveShareState | null) {
+    if (!state || state.starting || !settings.store.enableRichPresence) {
+        clearRichPresence();
+        return;
+    }
+    const p = configToProfile(currentConfig);
+    const resText = (state.stats?.height || p.height) >= 2160 ? "Fuente" : `${state.stats?.height || p.height}p`;
+    const fpsVal = Math.round(state.stats?.fps || p.fps);
+    const viewers = Math.max(0, state.stats?.viewers ?? 0);
+    const details = state.sourceTitle.slice(0, 128);
+    const stateText = viewers > 0
+        ? `En directo · ${resText} ${fpsVal} FPS · ${viewers} viendo`
+        : `En directo · ${resText} ${fpsVal} FPS`;
+
+    // Build join-call deep link (Discord itself enforces server/DM membership — we NEVER leak the secret watch token on public RPC!)
+    const joinCallUrl = state.voiceChannelId
+        ? (state.guildId
+            ? `https://discord.com/channels/${state.guildId}/${state.voiceChannelId}`
+            : `https://discord.com/channels/@me/${state.voiceChannelId}`)
+        : null;
+
+    const key = `${details}|${stateText}|${joinCallUrl || ""}|${viewers}`;
+    if (rpcActive && key === rpcLastKey) return;
+
+    const activity: Record<string, any> = {
+        application_id: SSE_RPC_APP_ID,
+        name: "ScreenShare Enhanced",
+        type: 3, // WATCHING
+        status_display_type: 2,
+        details,
+        state: stateText,
+        flags: 1,
+        timestamps: { start: state.startedAtMs },
+        party: {
+            id: `sse-${state.guildId || "dm"}-${state.voiceChannelId || state.room?.roomId || "call"}`,
+            size: [Math.max(1, viewers + 1), 20]
+        }
+    };
+
+    if (joinCallUrl) {
+        activity.buttons = [state.isDmCall ? "Ir a la llamada" : "Unirse a la llamada"];
+        activity.metadata = { button_urls: [joinCallUrl] };
+    }
+
+    try {
+        getFluxDispatcher()?.dispatch?.({
+            type: "LOCAL_ACTIVITY_UPDATE",
+            activity,
+            socketId: SSE_RPC_SOCKET_ID
+        });
+        rpcActive = true;
+        rpcLastKey = key;
+    } catch {}
+}
+
+function resolveViewerResFpsLabel(st: StreamStats | null): string {
+    const p = configToProfile(currentConfig);
+    const h = st?.height || p.height;
+    const res = h >= 2160 ? "Fuente" : `${h}p`;
+    const fps = st?.fps ? Math.round(st.fps) : p.fps;
+    return `${res} • ${fps} FPS`;
+}
+
+function updateOverlayStats() {
+    if (!activeShare) return;
+    const st = activeShare.stats;
+    if (overlayResFpsEl) {
+        overlayResFpsEl.textContent = activeShare.starting ? "Iniciando…" : resolveViewerResFpsLabel(st);
+    }
+    if (overlayViewersCountEl) {
+        const count = Math.max(0, st?.viewers ?? 0);
+        overlayViewersCountEl.textContent = String(count);
+    }
+    if (overlayViewersPopEl) {
+        const names = (st?.viewerNames || []).filter(Boolean);
+        const count = Math.max(0, st?.viewers ?? names.length);
+        overlayViewersPopEl.innerHTML = "";
+        const title = document.createElement("div");
+        title.className = "sse-pip-viewers-pop-title";
+        title.textContent = `Espectadores (${count})`;
+        overlayViewersPopEl.appendChild(title);
+        if (count === 0) {
+            const empty = document.createElement("div");
+            empty.className = "sse-pip-viewers-pop-empty";
+            empty.textContent = "Sin espectadores todavía";
+            overlayViewersPopEl.appendChild(empty);
+        } else if (names.length > 0) {
+            for (const n of names) {
+                const item = document.createElement("div");
+                item.className = "sse-pip-viewers-pop-item";
+                item.textContent = n;
+                overlayViewersPopEl.appendChild(item);
+            }
+        } else {
+            const item = document.createElement("div");
+            item.className = "sse-pip-viewers-pop-item";
+            item.textContent = `${count} conectado${count === 1 ? "" : "s"}`;
+            overlayViewersPopEl.appendChild(item);
+        }
+    }
+    if (overlayWarnEl) {
+        let warnText = "";
+        if (!activeShare.starting && st) {
+            const isCpuFallback = Boolean(
+                (!activeShare.nativeGpuMode) ||
+                (st.encoder && /openh264|libvpx|libaom|software|\bsw\b|\(cpu\)/i.test(st.encoder))
+            );
+            if (isCpuFallback) {
+                warnText = `⚠ Fallback CPU (${st.codec || "SW"})`;
+            } else if (st.qualityLimit && st.qualityLimit !== "none") {
+                warnText = `⚠ Limitado: ${st.qualityLimit}`;
+            } else if (st.fps > 0 && st.fps < configToProfile(currentConfig).fps * 0.72) {
+                warnText = `⚠ Rendimiento bajo (${st.fps} FPS)`;
+            }
+        }
+        overlayWarnEl.textContent = warnText;
+        overlayWarnEl.classList.toggle("visible", Boolean(warnText));
+    }
+    if (overlayStatsEl) {
+        overlayStatsEl.style.display = "none";
+    }
+    updateRichPresence(activeShare);
+}
+
+function applyPipGeometry(el: HTMLElement) {
+    pipWidth = Math.max(240, Math.min(window.innerWidth - 24, pipWidth));
+    const pipHeight = Math.round((pipWidth * 9) / 16);
+    pipLeft = Math.max(8, Math.min(window.innerWidth - pipWidth - 8, pipLeft));
+    pipTop = Math.max(8, Math.min(window.innerHeight - pipHeight - 8, pipTop));
+    el.style.width = `${pipWidth}px`;
+    el.style.left = `${pipLeft}px`;
+    el.style.top = `${pipTop}px`;
+}
+
+function returnToVoiceCall() {
+    if (!activeShare?.channelPath) return;
+    try {
+        window.history.pushState(null, "", activeShare.channelPath);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+    } catch {}
+}
+
+/**
+ * Watches the live video capture track for stalls (e.g. emulator entering exclusive fullscreen or DXGI reset)
+ * and hot-swaps a fresh capture track via RTCRtpSender.replaceTrack without dropping the room or leaking tracks.
+ */
+function startCaptureWatchdog(state: ActiveShareState) {
+    if (state.watchdogTimer !== null) window.clearInterval(state.watchdogTimer);
+    let lastFrameTime = performance.now();
+    let lastVideoTime = -1;
+    let stallCount = 0;
+    let mutedCount = 0;
+
+    state.watchdogTimer = window.setInterval(async () => {
+        if (activeShare !== state || state.recovering || state.nativeGpuMode || !state.stream || !state.hostSession) return;
+        const vTrack = state.stream.getVideoTracks()[0];
+        const trackEnded = !vTrack || vTrack.readyState !== "live";
+        if (vTrack?.muted) {
+            mutedCount++;
+        } else {
+            mutedCount = 0;
+        }
+        // Only treat muted as fatal if it persists >= 2 ticks (~3s), avoiding transient swaps during connection
+        const trackMutedStuck = mutedCount >= 2;
+
+        let stalled = false;
+        if (overlayVideoEl && document.hasFocus() && document.visibilityState === "visible" && !overlayVideoEl.paused) {
+            const cur = overlayVideoEl.currentTime;
+            if (cur !== lastVideoTime) {
+                lastVideoTime = cur;
+                lastFrameTime = performance.now();
+                stallCount = 0;
+            } else if (performance.now() - lastFrameTime > 3200) {
+                stalled = true;
+            }
+        }
+
+        if (trackEnded || trackMutedStuck || stalled) {
+            stallCount++;
+            if (stallCount < 2 && !trackEnded) return;
+            state.recovering = true;
+            try {
+                const profile = configToProfile(currentConfig);
+                const freshStream = await acquireCaptureStream(state.source, profile, state.deviceId);
+                const newTrack = freshStream.getVideoTracks()[0];
+                if (newTrack && activeShare === state && state.stream && state.hostSession) {
+                    const oldTrack = state.stream.getVideoTracks()[0];
+                    await state.hostSession.replaceVideoTrack(newTrack);
+                    if (oldTrack) {
+                        state.stream.removeTrack(oldTrack);
+                        try { oldTrack.stop(); } catch {}
+                    }
+                    state.stream.addTrack(newTrack);
+                    if (overlayVideoEl) {
+                        overlayVideoEl.srcObject = state.stream;
+                        if (document.hasFocus()) overlayVideoEl.play().catch(() => {});
+                    }
+                    lastFrameTime = performance.now();
+                    stallCount = 0;
+                    mutedCount = 0;
+                    console.log("[ScreenShareEnhanced] Captura recuperada en caliente (sin cortar sala).");
+                }
+            } catch (err) {
+                console.warn("[ScreenShareEnhanced] Reintento de captura falló:", err);
+            } finally {
+                state.recovering = false;
+            }
+        }
+    }, 1500);
+}
+
+/* === Minimalist Native-Style Floating Preview === */
+function mountOverlay() {
+    unmountOverlay();
+    if (!activeShare) return;
+
+    const root = document.createElement("div");
+    root.className = `sse-pip${activeShare.starting ? " loading" : ""}`;
+    root.id = "sse-overlay-root";
+    applyPipGeometry(root);
+
+    const mediaWrap = document.createElement("div");
+    mediaWrap.className = "sse-pip-media";
+
+    let mediaEl: HTMLElement;
+    let videoRef: HTMLVideoElement | null = null;
+    if (activeShare.stream) {
+        const video = document.createElement("video");
+        video.className = "sse-pip-video";
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.srcObject = activeShare.stream;
+        video.play().catch(() => {});
+        overlayVideoEl = video;
+        videoRef = video;
+        mediaEl = video;
+    } else {
+        // Zero-copy native GPU mode: lightweight static preview keeps Discord.exe at ~0% CPU!
+        const preview = document.createElement("img");
+        preview.className = "sse-pip-video";
+        preview.style.objectFit = "cover";
+        preview.alt = activeShare.sourceTitle;
+        if (activeShare.previewThumbUrl) preview.src = activeShare.previewThumbUrl;
+        overlayVideoEl = null;
+        mediaEl = preview;
+    }
+
+    const pausedOverlay = document.createElement("div");
+    pausedOverlay.className = "sse-pip-paused";
+    pausedOverlay.innerHTML = `<strong>¡Tu transmisión sigue en curso!</strong><span>Hemos pausado la vista previa para ahorrarte recursos.</span>`;
+
+    const loadingOverlay = document.createElement("div");
+    loadingOverlay.className = "sse-pip-loading";
+    loadingOverlay.innerHTML = `<div class="sse-pip-spinner"></div><span>Iniciando transmisión…</span>`;
+
+    mediaWrap.append(mediaEl, pausedOverlay, loadingOverlay);
+
+    // Top-center stylized yellow warning pill (CPU fallback / performance / limit alerts)
+    const topCenter = document.createElement("div");
+    topCenter.className = "sse-pip-top-center";
+    const warnPill = document.createElement("div");
+    warnPill.className = "sse-pip-warn-pill";
+    overlayWarnEl = warnPill;
+    topCenter.appendChild(warnPill);
+
+    const topBar = document.createElement("div");
+    topBar.className = "sse-pip-top";
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "sse-pip-back";
+    backBtn.innerHTML = `← <span>${activeShare.channelName || "Llamada"}</span>`;
+    backBtn.onclick = e => {
+        e.stopPropagation();
+        returnToVoiceCall();
+    };
+
+    const topRight = document.createElement("div");
+    topRight.className = "sse-pip-top-right";
+    overlayStatsEl = null;
+
+    const viewersBadge = document.createElement("div");
+    viewersBadge.className = "sse-pip-viewers";
+    viewersBadge.innerHTML = `${EYE_ICON_SVG}<span class="sse-pip-viewers-count">0</span>`;
+    const viewersPop = document.createElement("div");
+    viewersPop.className = "sse-pip-viewers-pop";
+    viewersBadge.appendChild(viewersPop);
+    overlayViewersCountEl = viewersBadge.querySelector(".sse-pip-viewers-count");
+    overlayViewersPopEl = viewersPop;
+
+    topRight.append(viewersBadge);
+    topBar.append(backBtn, topRight);
+
+    const bottomBar = document.createElement("div");
+    bottomBar.className = "sse-pip-bottom";
+    const resFpsLabel = document.createElement("span");
+    resFpsLabel.className = "sse-pip-label";
+    resFpsLabel.textContent = activeShare.starting ? "Iniciando…" : resolveViewerResFpsLabel(activeShare.stats);
+    overlayResFpsEl = resFpsLabel;
+
+    const actions = document.createElement("div");
+    actions.className = "sse-pip-actions";
+
+    const gearBtn = document.createElement("button");
+    gearBtn.type = "button";
+    gearBtn.className = "sse-pip-action-btn";
+    gearBtn.title = "Configuración rápida";
+    gearBtn.innerHTML = GEAR_ICON_SVG;
+    gearBtn.onclick = e => {
+        e.stopPropagation();
+        openSettingsMenu(gearBtn, applyLiveConfigToActiveShare, {
+            watchUrl: activeShare?.room?.watchUrl,
+            localWatchUrl: buildLocalWatchUrl(activeShare?.room)
+        });
+    };
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "sse-pip-action-btn stop";
+    stopBtn.title = "Dejar de compartir";
+    stopBtn.innerHTML = STOP_SCREEN_SVG;
+    stopBtn.onclick = e => {
+        e.stopPropagation();
+        void stopActiveShare();
+    };
+
+    actions.append(gearBtn, stopBtn);
+    bottomBar.append(resFpsLabel, actions);
+
+    for (const corner of ["nw", "ne", "sw", "se"] as const) {
+        const handle = document.createElement("div");
+        handle.className = `sse-resize-handle ${corner}`;
+        handle.addEventListener("mousedown", ev => {
+            if (ev.button !== 0) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            root.classList.add("resizing");
+            const startX = ev.clientX;
+            const startW = pipWidth;
+            const startRight = pipLeft + pipWidth;
+            const startBottom = pipTop + Math.round((pipWidth * 9) / 16);
+
+            const onMove = (me: MouseEvent) => {
+                const dx = me.clientX - startX;
+                const nextW = corner === "ne" || corner === "se" ? startW + dx : startW - dx;
+                pipWidth = Math.max(240, Math.min(window.innerWidth - 24, nextW));
+                const nextH = Math.round((pipWidth * 9) / 16);
+                if (corner === "nw" || corner === "sw") pipLeft = startRight - pipWidth;
+                if (corner === "nw" || corner === "ne") pipTop = startBottom - nextH;
+                applyPipGeometry(root);
+            };
+            const onUp = () => {
+                root.classList.remove("resizing");
+                window.removeEventListener("mousemove", onMove, true);
+                window.removeEventListener("mouseup", onUp, true);
+            };
+            window.addEventListener("mousemove", onMove, true);
+            window.addEventListener("mouseup", onUp, true);
+        });
+        root.appendChild(handle);
+    }
+
+    root.addEventListener("contextmenu", ev => ev.preventDefault());
+    root.addEventListener("mousedown", ev => {
+        if ((ev.target as HTMLElement).closest("button")) return;
+        ev.preventDefault();
+        const isRight = ev.button === 2;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const startLeft = pipLeft;
+        const startTop = pipTop;
+        const startW = pipWidth;
+        root.classList.add(isRight ? "resizing" : "dragging");
+
+        const onMove = (me: MouseEvent) => {
+            if (isRight) {
+                pipWidth = startW + (me.clientX - startX);
+            } else {
+                pipLeft = startLeft + (me.clientX - startX);
+                pipTop = startTop + (me.clientY - startY);
+            }
+            applyPipGeometry(root);
+        };
+        const onUp = () => {
+            root.classList.remove("dragging", "resizing");
+            window.removeEventListener("mousemove", onMove, true);
+            window.removeEventListener("mouseup", onUp, true);
+        };
+        window.addEventListener("mousemove", onMove, true);
+        window.addEventListener("mouseup", onUp, true);
+    });
+
+    root.addEventListener("dblclick", ev => {
+        if ((ev.target as HTMLElement).closest("button")) return;
+        returnToVoiceCall();
+    });
+
+    const syncFocusState = () => {
+        const focused = document.hasFocus() && document.visibilityState === "visible";
+        root.classList.toggle("paused", !focused);
+        if (videoRef) {
+            if (focused) {
+                videoRef.play().catch(() => {});
+            } else {
+                videoRef.pause();
+            }
+        }
+    };
+    window.addEventListener("focus", syncFocusState);
+    window.addEventListener("blur", syncFocusState);
+    document.addEventListener("visibilitychange", syncFocusState);
+    focusCleanup = () => {
+        window.removeEventListener("focus", syncFocusState);
+        window.removeEventListener("blur", syncFocusState);
+        document.removeEventListener("visibilitychange", syncFocusState);
+    };
+
+    root.append(mediaWrap, topCenter, topBar, bottomBar);
+    document.body.appendChild(root);
+    overlayRoot = root;
+    updateOverlayStats();
+}
+
+function unmountOverlay() {
+    closeActiveMenu();
+    if (focusCleanup) {
+        focusCleanup();
+        focusCleanup = null;
+    }
+    if (overlayVideoEl) {
+        try { overlayVideoEl.srcObject = null; } catch {}
+        overlayVideoEl = null;
+    }
+    overlayStatsEl = null;
+    overlayResFpsEl = null;
+    overlayViewersCountEl = null;
+    overlayViewersPopEl = null;
+    overlayWarnEl = null;
+    if (overlayRoot) {
+        overlayRoot.remove();
+        overlayRoot = null;
+    }
+}
+
+async function stopActiveShare(): Promise<void> {
+    startSeq++;
+    const prev = activeShare;
+    activeShare = null;
+    clearRichPresence();
+    syncVoiceCallButtonLiveState();
+
+    if (prev) {
+        if (prev.watchdogTimer !== null) {
+            window.clearInterval(prev.watchdogTimer);
+            prev.watchdogTimer = null;
+        }
+        if (prev.nativeStatsTimer !== null) {
+            window.clearInterval(prev.nativeStatsTimer);
+            prev.nativeStatsTimer = null;
+        }
+        try { prev.hostSession?.stop(); } catch {}
+        try { prev.wasapiHandle?.close(); } catch {}
+        if (prev.stream) {
+            for (const t of prev.stream.getTracks()) {
+                try { t.stop(); } catch {}
+            }
+        }
+    }
+
+    unmountOverlay();
+    clearCallTileShareWidgets();
+    await deleteInviteMessages();
+
+    const native = getNative();
+    if (native) {
+        try { await native.stopNativeStream?.(); } catch {}
+        try { await native.stopAudioLoopback(); } catch {}
+        try { await native.closeRoom(); } catch {}
+    }
+}
+
+async function startShareFlow(
+    source: NativeCaptureSource | null,
+    deviceId?: string,
+    deviceLabel?: string
+): Promise<void> {
+    const native = getNative();
+    if (!native) {
+        showToast("ScreenShare Enhanced: falta el puente nativo (chain-loader).");
+        return;
+    }
+
+    await stopActiveShare();
+    const mySeq = ++startSeq;
+
+    // Clamp target FPS cleanly to selected monitor's real refresh rate (prevents 120fps failure on 60Hz!)
+    if (source?.refreshHz && source.refreshHz > 1) {
+        detectedMaxRefreshHz = Math.max(60, source.refreshHz);
+    }
+    if (currentConfig.fps > detectedMaxRefreshHz) {
+        currentConfig.fps = detectedMaxRefreshHz >= 80 ? 80 : 60;
+    }
+
+    const profile = configToProfile(currentConfig);
+    const currentUser = UserStore.getCurrentUser();
+    const hostName = currentUser?.globalName || currentUser?.username || "Host";
+    const activeVc = getActiveVoiceChannel();
+    const channelId = activeVc?.id || getCurrentChannel()?.id || null;
+    const channelName = activeVc?.name || "Llamada";
+    const channelPath = activeVc?.path || window.location.pathname;
+    const shareTitle = source?.title || deviceLabel || "Pantalla";
+
+    // Mount the floating PiP IMMEDIATELY with a clean circular gold loading spinner!
+    const pendingState: ActiveShareState = {
+        starting: true,
+        startedAtMs: Date.now(),
+        voiceChannelId: channelId,
+        guildId: activeVc?.guildId || null,
+        isDmCall: Boolean(activeVc?.isDm),
+        stream: null,
+        nativeGpuMode: false,
+        nativeStatsTimer: null,
+        previewThumbUrl: source?.thumbnailDataUrl,
+        source,
+        deviceId,
+        room: null,
+        sourceTitle: shareTitle,
+        channelName,
+        channelPath,
+        hostName,
+        audioMode: "Iniciando…",
+        status: "Iniciando…",
+        stats: null,
+        hostSession: null,
+        wasapiHandle: null,
+        audioTrack: null,
+        watchdogTimer: null,
+        recovering: false
+    };
+    activeShare = pendingState;
+    mountOverlay();
+    syncVoiceCallButtonLiveState();
+
+    const preferTunnel = Boolean(settings.store.autoTunnel) && !String(settings.store.customSignalingUrl || "").trim();
+    const nativeHandle = source
+        ? (source.hwnd || Number(String(source.id || "").match(/^(?:screen|window):(\d+)/)?.[1] || 0))
+        : 0;
+    const canTryNative = Boolean(!deviceId && source && nativeHandle > 0 && typeof native.startNativeStream === "function");
+
+    // Run room+tunnel creation, native GPU engine startup, and thumbnail blur IN PARALLEL to slash startup latency!
+    let roomResult: { room: RoomInfo; daemon: any };
+    let gpuRes: any = null;
+    let blurredThumb: string | null = null;
+    try {
+        const [roomData, nativeAttempt, blurred] = await Promise.all([
+            native.createRoom({
+                hostName,
+                profile: profile.label,
+                sourceTitle: shareTitle,
+                preferTunnel
+            }),
+            canTryNative
+                ? native.startNativeStream({
+                    kind: source!.kind,
+                    hwnd: nativeHandle,
+                    width: profile.width,
+                    height: profile.height,
+                    fps: profile.fps,
+                    bitrateBps: profile.maxBitrateBps
+                }).catch((err: any) => {
+                    console.warn("[ScreenShareEnhanced] Motor GPU nativo no disponible, usando fallback Electron:", err);
+                    return null;
+                })
+                : Promise.resolve(null),
+            source?.thumbnailDataUrl
+                ? blurImageDataUrl(source.thumbnailDataUrl).catch(() => null)
+                : Promise.resolve(null)
+        ]);
+        roomResult = roomData;
+        gpuRes = nativeAttempt;
+        blurredThumb = blurred;
+    } catch (err: any) {
+        if (startSeq === mySeq && activeShare === pendingState) {
+            await stopActiveShare();
+        }
+        showToast(`Error al iniciar: ${err?.message || "desconocido"}`);
+        return;
+    }
+
+    // If user clicked Stop or started a new share while initializing, abort cleanly without posting any link!
+    if (startSeq !== mySeq || activeShare !== pendingState) {
+        return;
+    }
+
+    const { room, daemon } = roomResult;
+    const startedNativeGpu = Boolean(gpuRes?.ok);
+
+    if (startedNativeGpu) {
+        if (blurredThumb) {
+            try { await native.uploadRoomPreview(blurredThumb); } catch {}
+        }
+        if (startSeq !== mySeq || activeShare !== pendingState) return;
+
+        pendingState.starting = false;
+        pendingState.startedAtMs = Date.now();
+        pendingState.nativeGpuMode = true;
+        pendingState.room = room;
+        pendingState.audioMode = "GPU Zero-Copy";
+        pendingState.status = "En vivo • NVENC GPU";
+        pendingState.stats = {
+            codec: "H264",
+            encoder: gpuRes?.stats?.hardware === false ? (gpuRes?.stats?.encoder || "SW") : `NVENC GPU (${gpuRes?.stats?.encoder || "HW"})`,
+            width: profile.width,
+            height: profile.height,
+            fps: profile.fps,
+            mbps: 0,
+            rttMs: 0,
+            packetsLost: 0,
+            viewers: 0,
+            viewerNames: [],
+            linkType: "P2P Directo",
+            audioMode: "GPU Zero-Copy"
+        };
+
+        pendingState.nativeStatsTimer = window.setInterval(async () => {
+            if (activeShare !== pendingState) return;
+            try {
+                const st = await native.getNativeStreamStats();
+                if (st && activeShare === pendingState) {
+                    pendingState.stats = {
+                        codec: "H264",
+                        encoder: st.hardware ? `NVENC GPU (${st.encoder || "HW"})` : (st.encoder || "SW"),
+                        width: st.width || profile.width,
+                        height: st.height || profile.height,
+                        fps: Math.round(st.encodedFps || 0),
+                        mbps: Number(Number(st.mbps || 0).toFixed(2)),
+                        rttMs: 0,
+                        packetsLost: 0,
+                        viewers: Number(st.viewers || 0),
+                        viewerNames: Array.isArray(st.viewerNames) ? st.viewerNames : [],
+                        linkType: "P2P Directo",
+                        audioMode: "Zero-Copy GPU"
+                    };
+                    updateOverlayStats();
+                }
+            } catch {}
+        }, 1000);
+
+        overlayRoot?.classList.remove("loading");
+        updateOverlayStats();
+        syncVoiceCallButtonLiveState();
+        syncCallTileShareWidgets();
+
+        // Only send the invite link once BOTH stream & tunnel are ready!
+        if (settings.store.postInviteToChat && channelId) {
+            const linkLabel = source?.kind === "screen"
+                ? `Ver pantalla de ${hostName}`
+                : `Ver ${shareTitle}`;
+            await postFormattedInvite(channelId, linkLabel, room.watchUrl);
+        } else {
+            copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
+        }
+        return;
+    }
+
+    // Fallback path (non-Windows or virtual capture device): Electron WebRTC
+    const stream = await acquireCaptureStream(source, profile, deviceId);
+    if (startSeq !== mySeq || activeShare !== pendingState) {
+        for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+        return;
+    }
+
+    // Capture a fresh preview frame and destructively blur it so text is completely unreadable
+    const rawSnapshot = (await captureStreamSnapshotDataUrl(stream)) || source?.thumbnailDataUrl || null;
+    const snapshot = rawSnapshot ? await blurImageDataUrl(rawSnapshot) : null;
+    if (snapshot) {
+        try { await native.uploadRoomPreview(snapshot); } catch {}
+    }
+
+    let wasapiHandle: WasapiTrackHandle | null = null;
+    let audioTrack: MediaStreamTrack | null = null;
+    let audioMode = "Sin audio";
+    if (!deviceId && source) {
+        try {
+            let target: AudioTarget;
+            if (source.kind === "window" && source.pid > 0) {
+                target = { mode: "includeProcessTree", pid: source.pid };
+            } else if (settings.store.excludeDiscordAudio && daemon.discordPid > 0) {
+                target = { mode: "excludeProcessTree", pid: daemon.discordPid };
+            } else {
+                target = { mode: "systemLoopback" };
+            }
+            const status = await native.startAudioLoopback(target);
+            wasapiHandle = await createWasapiAudioTrack(daemon.controlPort, daemon.token);
+            audioTrack = wasapiHandle.track;
+            audioTrack.enabled = !currentConfig.muted;
+            stream.addTrack(audioTrack);
+            audioMode = status.mode === "include-process"
+                ? `App aislada (PID ${source.pid})`
+                : status.mode === "exclude-process"
+                    ? "Sin eco de Discord"
+                    : "Sistema";
+        } catch {
+            audioMode = "Audio fallback";
+        }
+    } else {
+        audioMode = "Dispositivo";
+    }
+
+    if (startSeq !== mySeq || activeShare !== pendingState) {
+        try { wasapiHandle?.close(); } catch {}
+        for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+        return;
+    }
+
+    const customWs = String(settings.store.customSignalingUrl || "").trim();
+    // Host runs on the same PC as screenshare-daemon: connect locally (0 ms, immune to tunnel hairpin/drops)
+    const wsUrl = customWs || room.localWsUrl || room.lanWsUrl || room.publicWsUrl || "";
+
+    const hostSession = new ScreenShareHostSession({
+        stream,
+        profile,
+        wsUrl,
+        roomId: room.roomId,
+        hostToken: room.hostToken,
+        iceServers: buildIceServers(),
+        audioModeLabel: audioMode,
+        onStatus: s => {
+            if (activeShare === pendingState) pendingState.status = s;
+        },
+        onStats: stats => {
+            if (activeShare === pendingState) {
+                pendingState.stats = stats;
+                updateOverlayStats();
+            }
+        },
+        onClosed: () => {
+            void stopActiveShare();
+        }
+    });
+
+    pendingState.starting = false;
+    pendingState.startedAtMs = Date.now();
+    pendingState.stream = stream;
+    pendingState.nativeGpuMode = false;
+    pendingState.room = room;
+    pendingState.audioMode = audioMode;
+    pendingState.status = "En vivo";
+    pendingState.hostSession = hostSession;
+    pendingState.wasapiHandle = wasapiHandle;
+    pendingState.audioTrack = audioTrack;
+
+    hostSession.start();
+    mountOverlay();
+    startCaptureWatchdog(pendingState);
+    syncVoiceCallButtonLiveState();
+    syncCallTileShareWidgets();
+
+    if (settings.store.postInviteToChat && channelId) {
+        const linkLabel = source?.kind === "screen"
+            ? `Ver pantalla de ${hostName}`
+            : `Ver ${shareTitle}`;
+        await postFormattedInvite(channelId, linkLabel, room.watchUrl);
+    } else {
+        copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
+    }
+}
+
+/* === 100% Pure-DOM Discord-Clone Picker Modal === */
+function closeEnhancedPickerModal() {
+    closeActiveMenu();
+    if (pickerKeyHandler) {
+        window.removeEventListener("keydown", pickerKeyHandler, true);
+        pickerKeyHandler = null;
+    }
+    if (pickerModalRoot) {
+        pickerModalRoot.remove();
+        pickerModalRoot = null;
+    }
+}
+
+function openEnhancedPickerModal() {
+    closeEnhancedPickerModal();
+
+    let tab: PickerTab = "apps";
+    let sources: NativeCaptureSource[] = [];
+    let devices: Array<{ deviceId: string; label: string }> = [];
+    let loading = true;
+    let starting = false;
+    let errorMsg: string | null = null;
+    let loopbackOk = true;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "sse-backdrop";
+    backdrop.id = "sse-picker-backdrop";
+    backdrop.addEventListener("click", ev => {
+        if (ev.target === backdrop) closeEnhancedPickerModal();
+    });
+
+    const modal = document.createElement("div");
+    modal.className = "sse-clone-modal";
+    modal.addEventListener("click", ev => ev.stopPropagation());
+    modal.addEventListener("mousedown", ev => ev.stopPropagation());
+
+    const top = document.createElement("div");
+    top.className = "sse-clone-top";
+    const tabsWrap = document.createElement("div");
+    tabsWrap.className = "sse-tabs";
+
+    const makeTabBtn = (id: PickerTab, iconSvg: string, label: string) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "sse-tab";
+        b.innerHTML = `${iconSvg}<span>${label}</span>`;
+        b.onclick = () => {
+            tab = id;
+            closeActiveMenu();
+            render();
+        };
+        return b;
+    };
+
+    const tabApps = makeTabBtn("apps", APPS_ICON_SVG, "Aplicaciones");
+    const tabScreens = makeTabBtn("screens", MONITOR_ICON_SVG, "Pantalla completa");
+    const tabDevices = makeTabBtn("devices", CAMERA_ICON_SVG, "Dispositivos");
+    tabsWrap.append(tabApps, tabScreens, tabDevices);
+    top.appendChild(tabsWrap);
+
+    const errorEl = document.createElement("div");
+    errorEl.className = "sse-error-banner";
+    errorEl.style.display = "none";
+
+    const scroll = document.createElement("div");
+    scroll.className = "sse-clone-scroll";
+
+    const footer = document.createElement("div");
+    footer.className = "sse-clone-footer";
+
+    const qualityBtn = document.createElement("button");
+    qualityBtn.type = "button";
+    qualityBtn.className = "sse-quality-summary";
+    qualityBtn.title = "Cambiar calidad y modo";
+
+    const footerActions = document.createElement("div");
+    footerActions.className = "sse-footer-actions";
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "sse-stop-btn";
+    stopBtn.textContent = "Detener";
+    stopBtn.style.display = activeShare ? "inline-flex" : "none";
+    stopBtn.onclick = () => {
+        void stopActiveShare();
+        closeEnhancedPickerModal();
+    };
+
+    const gearBtn = document.createElement("button");
+    gearBtn.type = "button";
+    gearBtn.className = "sse-gear-btn";
+    gearBtn.title = "Opciones de transmisión";
+    gearBtn.innerHTML = GEAR_ICON_SVG;
+
+    const openMenu = () => openSettingsMenu(gearBtn, renderFooter, { loopbackOk });
+    gearBtn.onclick = openMenu;
+    qualityBtn.onclick = openMenu;
+
+    footerActions.append(stopBtn, gearBtn);
+    footer.append(qualityBtn, footerActions);
+    modal.append(top, errorEl, scroll, footer);
+    backdrop.appendChild(modal);
+
+    const launch = (
+        source: NativeCaptureSource | null,
+        device?: { deviceId: string; label: string }
+    ) => {
+        if (starting) return;
+        starting = true;
+        // Close picker immediately and let the floating PiP show the loading spinner right away!
+        closeEnhancedPickerModal();
+        if (device) {
+            void startShareFlow(null, device.deviceId, device.label);
+        } else {
+            void startShareFlow(source);
+        }
+    };
+
+    const renderFooter = () => {
+        const p = configToProfile(currentConfig);
+        const resLabel = p.height === 2160 ? "Fuente" : `${p.height}p`;
+        const brPreset = BITRATE_PRESETS.find(b => b.id === currentConfig.bitrateId);
+        const brText = brPreset && brPreset.bps > 0
+            ? brPreset.valueText
+            : `Auto (${Math.round(p.maxBitrateBps / 1_000_000)} Mbps)`;
+        qualityBtn.innerHTML = `<strong>${starting ? "Iniciando…" : p.label}<span class="sse-gold-dot"></span></strong><span>${resLabel} &nbsp;•&nbsp; ${p.fps}fps &nbsp;•&nbsp; ${brText}</span>`;
+    };
+
+    const makeCard = (
+        titleText: string,
+        thumbUrl: string | undefined,
+        placeholderSvg: string,
+        iconUrl: string | undefined,
+        onClickStart: () => void
+    ) => {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "sse-card";
+        card.onclick = onClickStart;
+
+        const preview = document.createElement("div");
+        preview.className = "sse-card-preview";
+        if (thumbUrl) {
+            const img = document.createElement("img");
+            img.src = thumbUrl;
+            img.alt = titleText;
+            img.onerror = () => {
+                preview.innerHTML = `<div class="sse-card-placeholder">${placeholderSvg}</div>`;
+            };
+            preview.appendChild(img);
+        } else {
+            preview.innerHTML = `<div class="sse-card-placeholder">${placeholderSvg}</div>`;
+        }
+
+        const cta = document.createElement("div");
+        cta.className = "sse-card-hover-cta";
+        cta.innerHTML = `<span>${SHARE_MONITOR_CUTOUT_SVG} Compartir pantalla</span>`;
+        preview.appendChild(cta);
+
+        const caption = document.createElement("div");
+        caption.className = "sse-card-caption";
+        if (iconUrl) {
+            const icon = document.createElement("img");
+            icon.className = "sse-card-icon";
+            icon.src = iconUrl;
+            icon.alt = "";
+            icon.onerror = () => {
+                const fb = document.createElement("span");
+                fb.className = "sse-card-icon-fallback";
+                fb.innerHTML = placeholderSvg;
+                icon.replaceWith(fb);
+            };
+            caption.appendChild(icon);
+        } else {
+            const fb = document.createElement("span");
+            fb.className = "sse-card-icon-fallback";
+            fb.innerHTML = placeholderSvg;
+            caption.appendChild(fb);
+        }
+
+        const title = document.createElement("span");
+        title.className = "sse-card-title";
+        title.textContent = titleText;
+        caption.appendChild(title);
+
+        card.append(preview, caption);
+        return card;
+    };
+
+    const render = () => {
+        tabApps.classList.toggle("active", tab === "apps");
+        tabScreens.classList.toggle("active", tab === "screens");
+        tabDevices.classList.toggle("active", tab === "devices");
+
+        errorEl.style.display = errorMsg ? "block" : "none";
+        errorEl.textContent = errorMsg || "";
+
+        scroll.innerHTML = "";
+        if (loading) {
+            const empty = document.createElement("div");
+            empty.className = "sse-empty-state";
+            empty.textContent = "Cargando fuentes disponibles…";
+            scroll.appendChild(empty);
+            renderFooter();
+            return;
+        }
+
+        const grid = document.createElement("div");
+        grid.className = "sse-clone-grid";
+
+        if (tab === "apps") {
+            const apps = sources.filter(s => s.kind === "window");
+            if (apps.length === 0) {
+                const empty = document.createElement("div");
+                empty.className = "sse-empty-state";
+                empty.textContent = "No se encontraron ventanas visibles.";
+                scroll.appendChild(empty);
+            } else {
+                for (const s of apps) {
+                    grid.appendChild(makeCard(s.title, s.thumbnailDataUrl, APPS_ICON_SVG, s.appIconDataUrl, () => { void launch(s); }));
+                }
+                scroll.appendChild(grid);
+            }
+        } else if (tab === "screens") {
+            const screens = sources.filter(s => s.kind === "screen");
+            if (screens.length === 0) {
+                const empty = document.createElement("div");
+                empty.className = "sse-empty-state";
+                empty.textContent = "No se encontraron pantallas.";
+                scroll.appendChild(empty);
+            } else {
+                for (const s of screens) {
+                    grid.appendChild(makeCard(s.title, s.thumbnailDataUrl, MONITOR_ICON_SVG, undefined, () => { void launch(s); }));
+                }
+                scroll.appendChild(grid);
+            }
+        } else {
+            if (devices.length === 0) {
+                const empty = document.createElement("div");
+                empty.className = "sse-empty-state";
+                empty.textContent = "No hay cámaras ni capturadoras conectadas.";
+                scroll.appendChild(empty);
+            } else {
+                for (const d of devices) {
+                    grid.appendChild(makeCard(d.label, undefined, CAMERA_ICON_SVG, undefined, () => { void launch(null, d); }));
+                }
+                scroll.appendChild(grid);
+            }
+        }
+
+        renderFooter();
+    };
+
+    pickerKeyHandler = ev => {
+        if (ev.key === "Escape") {
+            if (activeMenuCleanup) closeActiveMenu();
+            else closeEnhancedPickerModal();
+        }
+    };
+    window.addEventListener("keydown", pickerKeyHandler, true);
+    document.body.appendChild(backdrop);
+    pickerModalRoot = backdrop;
+    render();
+
+    const native = getNative();
+    if (!native) {
+        loading = false;
+        errorMsg = "Puente nativo no disponible. Comprueba que chain-loader esté cargado.";
+        render();
+        return;
+    }
+
+    Promise.all([
+        native.listCaptureSources(),
+        navigator.mediaDevices.enumerateDevices().catch(() => [])
+    ])
+        .then(([resp, mediaDevs]: [any, MediaDeviceInfo[]]) => {
+            if (pickerModalRoot !== backdrop) return;
+            sources = resp?.sources || [];
+            loopbackOk = Boolean(resp?.processLoopbackSupported);
+
+            // Detect highest real monitor refresh rate to lock unsupported FPS options (e.g. 120fps on 60Hz!)
+            const maxHz = sources
+                .filter(s => s.kind === "screen" && s.refreshHz && s.refreshHz > 1)
+                .reduce((m, s) => Math.max(m, s.refreshHz || 0), 0);
+            if (maxHz > 0) {
+                detectedMaxRefreshHz = maxHz;
+                if (currentConfig.fps > maxHz) {
+                    currentConfig.fps = maxHz >= 80 ? 80 : 60;
+                }
+            }
+
+            devices = (mediaDevs || [])
+                .filter(d => d.kind === "videoinput")
+                .map((d, i) => ({
+                    deviceId: d.deviceId,
+                    label: d.label || `Dispositivo de vídeo ${i + 1}`
+                }));
+        })
+        .catch((e: any) => {
+            if (pickerModalRoot === backdrop) {
+                errorMsg = e?.message || "No se pudieron listar pantallas/ventanas.";
+            }
+        })
+        .finally(() => {
+            if (pickerModalRoot === backdrop) {
+                loading = false;
+                render();
+            }
+        });
+}
+
+/* === Voice Call Control Bar Injection === */
+function findHorizontalControlRow(anchorBtn: HTMLElement, stopAt: HTMLElement): HTMLElement | null {
+    let node: HTMLElement | null = anchorBtn.parentElement;
+    while (node && node !== stopAt) {
+        const style = window.getComputedStyle(node);
+        const isFlexRow = style.display.includes("flex") && !style.flexDirection.startsWith("column");
+        const directButtons = Array.from(node.children).filter(el => el.querySelector("button") || el.tagName === "BUTTON");
+        if (isFlexRow && directButtons.length >= 2) return node;
+        node = node.parentElement;
+    }
+    return anchorBtn.parentElement;
+}
+
+function injectVoiceCallBarButton() {
+    const callContainers = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'));
+    for (const callEl of callContainers) {
+        if (callEl.querySelector("[data-sse-call-btn]")) continue;
+
+        const buttons = Array.from(callEl.querySelectorAll("button"));
+        const shareBtn = buttons.find(b =>
+            /compartir.*pantalla|share.*screen|go live|dejar de transmitir|stop streaming/i.test(
+                b.getAttribute("aria-label") || ""
+            )
+        );
+        const disconnectBtn = buttons.find(b =>
+            /disconnect|desconectar|salir|leave/i.test(b.getAttribute("aria-label") || "") ||
+            /disconnect|redButton/i.test(b.className || "")
+        );
+        const anchorBtn = shareBtn || disconnectBtn;
+        if (!anchorBtn) continue;
+
+        const hostRow = findHorizontalControlRow(anchorBtn, callEl);
+        if (!hostRow || hostRow.querySelector("[data-sse-call-btn]")) continue;
+
+        const wrap = document.createElement("div");
+        wrap.className = "sse-voice-bar-wrap";
+        wrap.dataset.sseCallWrap = "1";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.sseCallBtn = "1";
+        btn.className = `sse-voice-bar-btn${activeShare ? " live" : ""}`;
+        btn.setAttribute("aria-label", "Enhanced");
+        btn.innerHTML = `${SHARE_MONITOR_CUTOUT_SVG}<span class="sse-live-dot" style="display:${activeShare ? "block" : "none"}"></span>`;
+        btn.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            openEnhancedPickerModal();
+        };
+
+        const tooltip = document.createElement("div");
+        tooltip.className = "sse-enhanced-tooltip";
+        tooltip.innerHTML =
+            `<span class="sse-enhanced-text">Enhanced</span>` +
+            `<span class="sse-sparkle s1">✦</span>` +
+            `<span class="sse-sparkle s2">✦</span>` +
+            `<span class="sse-sparkle s3">✦</span>` +
+            `<span class="sse-sparkle s4">✦</span>` +
+            `<span class="sse-sparkle s5">✦</span>` +
+            `<span class="sse-sparkle s6">✦</span>` +
+            `<span class="sse-sparkle s7">✦</span>`;
+
+        wrap.append(btn, tooltip);
+
+        let directAnchor: HTMLElement | null = anchorBtn;
+        while (directAnchor && directAnchor.parentElement !== hostRow) {
+            directAnchor = directAnchor.parentElement;
+        }
+        if (shareBtn && directAnchor?.parentElement === hostRow) {
+            hostRow.insertBefore(wrap, directAnchor.nextSibling);
+        } else if (directAnchor?.parentElement === hostRow) {
+            hostRow.insertBefore(wrap, directAnchor);
+        } else {
+            hostRow.appendChild(wrap);
+        }
+    }
+}
+
+function removeInjectedButtons() {
+    for (const el of Array.from(document.querySelectorAll("[data-sse-call-wrap]"))) {
+        el.remove();
+    }
+}
+
+function scheduleDomSync() {
+    if (domSyncTimer !== null) return;
+    domSyncTimer = window.setTimeout(() => {
+        domSyncTimer = null;
+        injectVoiceCallBarButton();
+        syncCallTileShareWidgets();
+        syncChatInviteCards();
+    }, 220);
+}
+
+/* === Golden Chat Embed Card & Clickable Preview Image === */
+function buildPreviewUrlFromWatch(watchUrl: string): string | null {
+    try {
+        const u = new URL(watchUrl);
+        if (!u.pathname.includes("/watch")) return null;
+        const room = u.searchParams.get("room");
+        const token = u.searchParams.get("token");
+        if (!room || !token) return null;
+        return `${u.origin}/preview.jpg?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`;
+    } catch {
+        return null;
+    }
+}
+
+function openStreamUrl(watchUrl: string, requiredChannelId?: string | null) {
+    // Host testing their own active stream can always open it
+    if (activeShare?.room?.watchUrl && activeShare.room.watchUrl === watchUrl) {
+        try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
+        return;
+    }
+    if (requiredChannelId) {
+        try {
+            const SelectedChannelStore = getCommonStore("SelectedChannelStore");
+            const ChannelStore = getCommonStore("ChannelStore");
+            const ch = ChannelStore?.getChannel?.(requiredChannelId);
+            const currentVoiceId = SelectedChannelStore?.getVoiceChannelId?.() || null;
+            const isCallChannel = ch && (ch.type === 2 || ch.type === 13 || ch.type === 1 || ch.type === 3);
+            if (isCallChannel && currentVoiceId !== String(requiredChannelId)) {
+                showToast("Únete primero a la llamada para ver esta transmisión.");
+                const path = ch.guild_id
+                    ? `/channels/${ch.guild_id}/${ch.id}`
+                    : `/channels/@me/${ch.id}`;
+                window.history.pushState(null, "", path);
+                window.dispatchEvent(new PopStateEvent("popstate"));
+                return;
+            }
+        } catch {}
+    }
+    try {
+        window.open(watchUrl, "_blank", "noopener,noreferrer");
+    } catch {}
+}
+
+function clearChatInviteCards() {
+    document.querySelectorAll(".sse-chat-card").forEach(el => el.remove());
+    document.querySelectorAll('[data-sse-clickable-embed="1"]').forEach(el => {
+        el.removeAttribute("data-sse-clickable-embed");
+    });
+    document.querySelectorAll('[data-sse-dup-link="1"]').forEach(el => {
+        el.removeAttribute("data-sse-dup-link");
+    });
+}
+
+function syncChatInviteCards() {
+    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/watch?room="]'));
+    for (const link of links) {
+        if (link.closest(".sse-chat-card")) continue;
+        const watchUrl = link.getAttribute("href") || link.href || "";
+        if (!SSE_WATCH_URL_RE.test(watchUrl)) continue;
+
+        const msgEl = link.closest<HTMLElement>('[id^="chat-messages-"], [class*="messageListItem_"], [class*="contents_"]');
+        if (!msgEl) continue;
+        const msgIdMatch = (msgEl.id || "").match(/^chat-messages-(\d+)-\d+/);
+        const msgChannelId = msgIdMatch ? msgIdMatch[1] : (getCurrentChannel()?.id || null);
+
+        const contentLine = link.closest<HTMLElement>('[class*="messageContent_"]') || link.parentElement;
+
+        const nativeEmbed = msgEl.querySelector<HTMLElement>('[class*="embedFull_"], article[class*="embed_"]');
+        if (nativeEmbed) {
+            // Discord already unfurled the native golden embed — remove any fallback card to avoid duplicates!
+            msgEl.querySelector(".sse-chat-card")?.remove();
+            // Hide the duplicate plain link line above the card when the card itself has the clickable title & image
+            if (contentLine && (contentLine.textContent || "").trim() === (link.textContent || "").trim()) {
+                contentLine.setAttribute("data-sse-dup-link", "1");
+            }
+
+            // Make the native embed preview image clickable straight to the stream (instead of Discord lightbox)!
+            const imgTargets = Array.from(nativeEmbed.querySelectorAll<HTMLElement>('a[class*="imageWrapper_"], div[class*="imageWrapper_"], img'));
+            for (const target of imgTargets) {
+                if (target.getAttribute("data-sse-clickable-embed") === "1") continue;
+                target.setAttribute("data-sse-clickable-embed", "1");
+                target.title = "Clic para ver la transmisión en directo";
+                target.addEventListener("click", ev => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation?.();
+                    openStreamUrl(watchUrl, msgChannelId);
+                }, true);
+            }
+            continue;
+        }
+
+        // Native embed did NOT unfurl (e.g. Discordbot missed fresh trycloudflare DNS) — render matching golden card!
+        if (contentLine && (contentLine.textContent || "").trim() === (link.textContent || "").trim()) {
+            contentLine.setAttribute("data-sse-dup-link", "1");
+        }
+        const existingCard = msgEl.querySelector<HTMLElement>(".sse-chat-card");
+        if (existingCard && existingCard.getAttribute("data-sse-watch-url") === watchUrl) {
+            continue;
+        }
+        existingCard?.remove();
+
+        const linkLabel = (link.textContent || "Ver transmisión").trim();
+        const card = document.createElement("div");
+        card.className = "sse-chat-card";
+        card.setAttribute("data-sse-watch-url", watchUrl);
+
+        const titleEl = document.createElement("a");
+        titleEl.className = "sse-chat-card-title";
+        titleEl.href = watchUrl;
+        titleEl.target = "_blank";
+        titleEl.rel = "noopener noreferrer";
+        titleEl.textContent = linkLabel;
+        titleEl.onclick = ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openStreamUrl(watchUrl, msgChannelId);
+        };
+
+        const descEl = document.createElement("div");
+        descEl.className = "sse-chat-card-desc";
+        descEl.textContent = "En directo • P2P Directo • Clic en la imagen para entrar";
+
+        const previewBtn = document.createElement("a");
+        previewBtn.className = "sse-chat-card-preview";
+        previewBtn.href = watchUrl;
+        previewBtn.target = "_blank";
+        previewBtn.rel = "noopener noreferrer";
+        previewBtn.onclick = ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openStreamUrl(watchUrl, msgChannelId);
+        };
+
+        const previewUrl = buildPreviewUrlFromWatch(watchUrl);
+        if (previewUrl) {
+            const img = document.createElement("img");
+            img.className = "sse-chat-card-img";
+            img.src = previewUrl;
+            img.alt = linkLabel;
+            img.onerror = () => { img.style.display = "none"; };
+            previewBtn.appendChild(img);
+        }
+
+        const hover = document.createElement("div");
+        hover.className = "sse-chat-card-hover";
+        hover.innerHTML = `<span class="sse-chat-card-cta">${SHARE_MONITOR_CUTOUT_SVG}<span>Ver directo</span></span>`;
+        previewBtn.appendChild(hover);
+
+        card.append(titleEl, descEl, previewBtn);
+
+        const insertHost = link.closest<HTMLElement>('[class*="messageContent_"]') || link.parentElement;
+        if (insertHost?.parentElement) {
+            insertHost.parentElement.insertBefore(card, insertHost.nextSibling);
+        } else {
+            msgEl.appendChild(card);
+        }
+    }
+}
+
+/* === Native Call-Tile Join Widget (CinemaCord participant-tile strategy) === */
+const SSE_WATCH_URL_RE = /https?:\/\/[^\s)>"']+\/watch\?[^\s)>"']*room=[A-Za-z0-9]+[^\s)>"']*token=[A-Za-z0-9]+/i;
+
+interface DiscoveredShare {
+    userId: string;
+    name: string;
+    watchUrl: string;
+    isSelf: boolean;
+}
+
+function getCommonStore(name: string): any {
+    const w = window as any;
+    return w.Vencord?.Webpack?.Common?.[name] || null;
+}
+
+function getTopVisibleCallTiles(callEl: HTMLElement): HTMLElement[] {
+    const cr = callEl.getBoundingClientRect();
+    const tiles = Array.from(callEl.querySelectorAll('[class*="tile_"], [class*="participant_"], [class*="tileChild_"]')) as HTMLElement[];
+    const visibleTiles = tiles.filter(el => {
+        if (el.closest('[class*="bottomControls_"]') || el.closest(".sse-tile-overlay")) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 48 || r.height < 40) return false;
+        const w = Math.min(r.right, cr.right) - Math.max(r.left, cr.left);
+        const h = Math.min(r.bottom, cr.bottom) - Math.max(r.top, cr.top);
+        return w >= 36 && h >= 28;
+    });
+    const visibleSet = new Set(visibleTiles);
+    return visibleTiles.filter(el => {
+        let p = el.parentElement;
+        while (p && p !== callEl) {
+            if (visibleSet.has(p)) return false;
+            p = p.parentElement;
+        }
+        return true;
+    });
+}
+
+function findParticipantTile(callEl: HTMLElement, userId: string, displayName: string): HTMLElement | null {
+    const topTiles = getTopVisibleCallTiles(callEl);
+    if (!topTiles.length) return null;
+    const callRect = callEl.getBoundingClientRect();
+
+    const pickLargest = (list: HTMLElement[]) => {
+        let best: HTMLElement | null = null;
+        let bestArea = 0;
+        for (const tile of list) {
+            const r = tile.getBoundingClientRect();
+            const w = Math.min(r.right, callRect.right) - Math.max(r.left, callRect.left);
+            const h = Math.min(r.bottom, callRect.bottom) - Math.max(r.top, callRect.top);
+            const area = Math.max(0, w) * Math.max(0, h);
+            if (area > bestArea) { best = tile; bestArea = area; }
+        }
+        return best;
+    };
+
+    if (userId) {
+        const idMatches = topTiles.filter(tile => {
+            if (tile.getAttribute("data-user-id") === userId) return true;
+            if (Array.from(tile.querySelectorAll("img")).some(img => {
+                const src = String(img.getAttribute("src") || img.src || "");
+                return src.includes(`/${userId}/`) || src.includes(`avatars/${userId}`);
+            })) return true;
+            return Array.from(tile.querySelectorAll("[style]")).some(el => {
+                const st = el.getAttribute("style") || "";
+                return st.includes(`/${userId}/`) || st.includes(`avatars/${userId}`);
+            });
+        });
+        const bestId = pickLargest(idMatches);
+        if (bestId) return bestId;
+    }
+
+    const name = displayName.trim().toLowerCase();
+    if (name) {
+        const nameMatches = topTiles.filter(tile => {
+            const aria = String(tile.getAttribute("aria-label") || "").trim().toLowerCase();
+            if (aria && (aria === name || aria.includes(name))) return true;
+            return Array.from(tile.querySelectorAll('[class*="overlayTitleText_"], [class*="overlayTitle_"], [class*="title_"], [class*="name_"]'))
+                .some(el => {
+                    const t = String(el.textContent || "").trim().toLowerCase();
+                    return t && (t === name || t.includes(name));
+                });
+        });
+        const bestName = pickLargest(nameMatches);
+        if (bestName) return bestName;
+    }
+
+    return topTiles.length === 1 && userId === String(UserStore.getCurrentUser()?.id || "")
+        ? topTiles[0]
+        : null;
+}
+
+function discoverActiveShares(): DiscoveredShare[] {
+    const out = new Map<string, DiscoveredShare>();
+    const me = UserStore.getCurrentUser();
+    const myId = String(me?.id || "");
+    const myName = me?.globalName || me?.username || "Host";
+
+    if (activeShare?.room?.watchUrl && myId) {
+        out.set(myId, {
+            userId: myId,
+            name: myName,
+            watchUrl: activeShare.room.watchUrl,
+            isSelf: true
+        });
+    }
+
+    try {
+        const MessageStore = getCommonStore("MessageStore");
+        const SelectedChannelStore = getCommonStore("SelectedChannelStore");
+        const chId = SelectedChannelStore?.getVoiceChannelId?.() || getCurrentChannel()?.id || null;
+        if (MessageStore?.getMessages && chId) {
+            const collection = MessageStore.getMessages(chId);
+            const arr: any[] = typeof collection?.toArray === "function"
+                ? collection.toArray()
+                : Array.isArray(collection?._array)
+                    ? collection._array
+                    : [];
+            // Scan newest first; keep latest invite per author within the last 6 hours
+            const cutoff = Date.now() - 6 * 3600 * 1000;
+            for (let i = arr.length - 1; i >= 0; i--) {
+                const m = arr[i];
+                const authorId = String(m?.author?.id || "");
+                if (!authorId || out.has(authorId)) continue;
+                const ts = m?.timestamp ? new Date(m.timestamp).getTime() : Date.now();
+                if (ts < cutoff) break;
+                const match = String(m?.content || "").match(SSE_WATCH_URL_RE);
+                if (match) {
+                    out.set(authorId, {
+                        userId: authorId,
+                        name: m?.author?.globalName || m?.author?.username || "Usuario",
+                        watchUrl: match[0],
+                        isSelf: authorId === myId
+                    });
+                }
+            }
+        }
+    } catch {}
+
+    return Array.from(out.values());
+}
+
+function clearCallTileShareWidgets() {
+    document.querySelectorAll(".sse-tile-overlay").forEach(el => el.remove());
+    document.querySelectorAll('[data-sse-tile-host="1"]').forEach(el => {
+        el.removeAttribute("data-sse-tile-host");
+        el.removeAttribute("data-sse-tile-url");
+    });
+}
+
+function syncCallTileShareWidgets() {
+    const callEl = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'))
+        .find(el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 200 && r.height >= 140;
+        });
+    if (!callEl) {
+        clearCallTileShareWidgets();
+        return;
+    }
+
+    const shares = discoverActiveShares();
+    const activeTiles = new Set<HTMLElement>();
+
+    for (const share of shares) {
+        const tile = findParticipantTile(callEl, share.userId, share.name);
+        if (!tile) continue;
+        activeTiles.add(tile);
+
+        const existing = tile.querySelector<HTMLElement>(".sse-tile-overlay");
+        if (existing && tile.getAttribute("data-sse-tile-url") === share.watchUrl) {
+            continue;
+        }
+        existing?.remove();
+
+        tile.setAttribute("data-sse-tile-host", "1");
+        tile.setAttribute("data-sse-tile-url", share.watchUrl);
+
+        const overlay = document.createElement("div");
+        overlay.className = "sse-tile-overlay";
+
+        const pill = document.createElement("div");
+        pill.className = "sse-tile-live-pill";
+        pill.innerHTML = `<span class="sse-tile-live-dot"></span><span>EN VIVO</span>`;
+        overlay.appendChild(pill);
+
+        if (!share.isSelf) {
+            const joinBtn = document.createElement("button");
+            joinBtn.type = "button";
+            joinBtn.className = "sse-tile-join-btn";
+            joinBtn.innerHTML = `${SHARE_MONITOR_CUTOUT_SVG}<span>Ver directo</span>`;
+            joinBtn.onclick = e => {
+                e.preventDefault();
+                e.stopPropagation();
+                window.open(share.watchUrl, "_blank", "noopener,noreferrer");
+            };
+            overlay.appendChild(joinBtn);
+        }
+
+        tile.appendChild(overlay);
+    }
+
+    document.querySelectorAll<HTMLElement>('[data-sse-tile-host="1"]').forEach(el => {
+        if (!activeTiles.has(el)) {
+            el.querySelector(".sse-tile-overlay")?.remove();
+            el.removeAttribute("data-sse-tile-host");
+            el.removeAttribute("data-sse-tile-url");
+        }
+    });
+}
+
+export default definePlugin({
+    name: "ScreenShareEnhanced",
+    description:
+        "Compartir pantalla P2P de alta calidad y bajo consumo impulsado por su propia tecnología WebRTC nativa y audio WASAPI aislado (sin eco de Discord). No utiliza las APIs ni los servidores de streaming de Discord. Compatible como módulo activable junto a CinemaCord.",
+    authors: [{ name: "SavinCord", id: 0n }],
+    settings,
+
+    start() {
+        injectVoiceCallBarButton();
+        domObserver = new MutationObserver(scheduleDomSync);
+        domObserver.observe(document.body, { childList: true, subtree: true });
+        console.log("[ScreenShareEnhanced] Botón dorado Enhanced activo.");
+    },
+
+    stop() {
+        if (domObserver) {
+            domObserver.disconnect();
+            domObserver = null;
+        }
+        if (domSyncTimer !== null) {
+            window.clearTimeout(domSyncTimer);
+            domSyncTimer = null;
+        }
+        closeEnhancedPickerModal();
+        clearCallTileShareWidgets();
+        clearChatInviteCards();
+        clearRichPresence();
+        removeInjectedButtons();
+        void stopActiveShare();
+        const native = getNative();
+        if (native) {
+            void native.stopDaemon().catch(() => {});
+        }
+        console.log("[ScreenShareEnhanced] Módulo detenido y recursos liberados.");
+    }
+});

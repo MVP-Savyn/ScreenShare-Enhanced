@@ -1,0 +1,446 @@
+//! Zero-config Cloudflare Quick Tunnel manager ($0 cost, zero account, zero port-forwarding).
+//! Only carries tiny WebRTC signaling JSON (SDP + ICE). ALL video/audio flows directly P2P.
+//! Automatically reuses CinemaCord's or DiscordP2P's existing cloudflared binary when present.
+
+use crate::process_guard::ProcessGuard;
+use crate::types::TunnelState;
+use crate::utils::get_data_dir;
+use futures_util::StreamExt;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex as AsyncMutex;
+use tracing::{info, warn};
+
+static QUICK_TUNNEL_URL_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)https://[a-z0-9-]+\.trycloudflare\.com\b").unwrap());
+
+/// Verifies a new trycloudflare quick tunnel via Cloudflare DNS-over-HTTPS first
+/// (so we never poison the Windows/browser OS DNS cache with a premature NXDOMAIN),
+/// then checks `/health` once the A record exists.
+async fn wait_for_tunnel_ready(public_url: &str, max_wait: Duration) -> bool {
+    let host = public_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host.is_empty() {
+        return false;
+    }
+
+    let client = match reqwest::Client::builder()
+        .user_agent("ScreenShareEnhanced/0.1")
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let doh_url = format!("https://1.1.1.1/dns-query?name={}&type=A", host);
+    let mut dns_ok = false;
+
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = client
+            .get(&doh_url)
+            .header("accept", "application/dns-json")
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                    let status = json.get("Status").and_then(|v| v.as_u64()).unwrap_or(99);
+                    let has_answer = json
+                        .get("Answer")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| !arr.is_empty())
+                        .unwrap_or(false);
+                    if status == 0 && has_answer {
+                        dns_ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+
+    if !dns_ok {
+        warn!("DoH did not resolve {} within {:?}", host, max_wait);
+        return false;
+    }
+
+    let health_url = format!("{}/health", public_url.trim_end_matches('/'));
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(resp) = client.get(&health_url).send().await {
+            if resp.status().is_success() {
+                info!("Tunnel edge health verified: {}", health_url);
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+
+    // DNS is live even if local resolver lagged slightly on /health
+    true
+}
+
+pub struct TunnelManager {
+    guard: Arc<ProcessGuard>,
+    state: Mutex<TunnelState>,
+    child: AsyncMutex<Option<Child>>,
+    start_lock: AsyncMutex<()>,
+    generation: Mutex<u64>,
+}
+
+impl TunnelManager {
+    pub fn new(guard: Arc<ProcessGuard>) -> Self {
+        let installed = Self::find_cloudflared_binary().is_some();
+        Self {
+            guard,
+            state: Mutex::new(TunnelState {
+                binary_installed: installed,
+                ..Default::default()
+            }),
+            child: AsyncMutex::new(None),
+            start_lock: AsyncMutex::new(()),
+            generation: Mutex::new(0),
+        }
+    }
+
+    pub fn own_binary_path() -> PathBuf {
+        let exe = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+        get_data_dir().join("bin").join(exe)
+    }
+
+    pub fn find_cloudflared_binary() -> Option<PathBuf> {
+        let exe = if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" };
+        let own = Self::own_binary_path();
+        if own.exists() {
+            return Some(own);
+        }
+
+        // Reuse CinemaCord or DiscordP2P cloudflared without duplicating ~55 MB on disk
+        let mut bases: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            bases.push(PathBuf::from(local));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join("Library").join("Application Support"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            bases.push(PathBuf::from(xdg));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join(".local").join("share"));
+        }
+        if let Some(parent) = get_data_dir().parent() {
+            bases.push(parent.to_path_buf());
+        }
+        for base in bases {
+            for sibling_app in ["CinemaCord", "DiscordP2P"] {
+                let candidate = base.join(sibling_app).join("bin").join(exe);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        // Also check system PATH
+        if let Ok(path_env) = std::env::var("PATH") {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            for dir in path_env.split(sep) {
+                let candidate = PathBuf::from(dir).join(exe);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn download_url() -> String {
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+        if cfg!(windows) {
+            format!(
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-{}.exe",
+                arch
+            )
+        } else if cfg!(target_os = "macos") {
+            format!(
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{}.tgz",
+                arch
+            )
+        } else {
+            format!(
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{}",
+                arch
+            )
+        }
+    }
+
+    pub async fn ensure_binary(&self) -> Result<PathBuf, String> {
+        if let Some(p) = Self::find_cloudflared_binary() {
+            if let Ok(mut s) = self.state.lock() {
+                s.binary_installed = true;
+            }
+            return Ok(p);
+        }
+
+        let dest = Self::own_binary_path();
+        if let Some(dir) = dest.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let url = Self::download_url();
+        info!("Downloading cloudflared for zero-config signaling tunnel from {}", url);
+
+        let client = reqwest::Client::builder()
+            .user_agent("ScreenShareEnhanced/0.1")
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("reqwest client error: {e}"))?;
+
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("failed downloading cloudflared: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("cloudflared download HTTP {}", resp.status()));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp_tgz = dest.with_extension("tgz");
+            let mut file = tokio::fs::File::create(&tmp_tgz)
+                .await
+                .map_err(|e| format!("create tmp tgz: {e}"))?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let b = chunk.map_err(|e| format!("stream error: {e}"))?;
+                file.write_all(&b).await.map_err(|e| format!("write error: {e}"))?;
+            }
+            let _ = file.flush().await;
+            drop(file);
+            let status = Command::new("tar")
+                .args(["-xzf", &tmp_tgz.to_string_lossy(), "-C", &dest.parent().unwrap().to_string_lossy()])
+                .status()
+                .await
+                .map_err(|e| format!("tar extract failed: {e}"))?;
+            let _ = tokio::fs::remove_file(&tmp_tgz).await;
+            if !status.success() {
+                return Err("failed extracting cloudflared archive".to_string());
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let tmp = dest.with_extension("tmp");
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| format!("create tmp bin: {e}"))?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let b = chunk.map_err(|e| format!("stream error: {e}"))?;
+                file.write_all(&b).await.map_err(|e| format!("write error: {e}"))?;
+            }
+            file.flush().await.map_err(|e| format!("flush error: {e}"))?;
+            drop(file);
+            tokio::fs::rename(&tmp, &dest)
+                .await
+                .map_err(|e| format!("rename bin: {e}"))?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&dest) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&dest, perms);
+            }
+        }
+
+        if let Ok(mut s) = self.state.lock() {
+            s.binary_installed = true;
+        }
+        Ok(dest)
+    }
+
+    pub fn state(&self) -> TunnelState {
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub async fn start_quick_tunnel(&self, local_port: u16) -> Result<TunnelState, String> {
+        let _lock = self.start_lock.lock().await;
+        if let Some(url) = self.state().public_url {
+            if self.state().running {
+                return Ok(self.state());
+            }
+            let _ = url;
+        }
+
+        self.stop_inner().await;
+
+        let my_gen = {
+            let mut g = self.generation.lock().unwrap();
+            *g += 1;
+            *g
+        };
+
+        if let Ok(mut s) = self.state.lock() {
+            s.starting = true;
+            s.running = false;
+            s.public_url = None;
+            s.ws_url = None;
+            s.error = None;
+        }
+
+        let bin = match self.ensure_binary().await {
+            Ok(b) => b,
+            Err(e) => {
+                if let Ok(mut s) = self.state.lock() {
+                    s.starting = false;
+                    s.error = Some(e.clone());
+                }
+                return Err(e);
+            }
+        };
+
+        let target = format!("http://127.0.0.1:{}", local_port);
+        let mut cmd = Command::new(&bin);
+        cmd.args(["tunnel", "--no-autoupdate", "--url", &target])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        ProcessGuard::prepare_command(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            let msg = format!("failed spawning cloudflared: {e}");
+            if let Ok(mut s) = self.state.lock() {
+                s.starting = false;
+                s.error = Some(msg.clone());
+            }
+            msg
+        })?;
+        self.guard.assign_tokio_child(&child);
+
+        let stderr = child.stderr.take();
+        let stdout = child.stdout.take();
+        *self.child.lock().await = Some(child);
+
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let url_tx = Arc::new(Mutex::new(Some(url_tx)));
+        let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<()>();
+        let conn_tx = Arc::new(Mutex::new(Some(conn_tx)));
+
+        for stream_opt in [stderr.map(tokio::io::BufReader::new).map(|r| Box::new(r) as Box<dyn tokio::io::AsyncBufRead + Unpin + Send>),
+            stdout.map(tokio::io::BufReader::new).map(|r| Box::new(r) as Box<dyn tokio::io::AsyncBufRead + Unpin + Send>)] {
+            if let Some(reader) = stream_opt {
+                let tx_clone = url_tx.clone();
+                let conn_clone = conn_tx.clone();
+                tokio::spawn(async move {
+                    let mut lines = reader.lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let lower = line.to_ascii_lowercase();
+                        if lower.contains("err ") || lower.contains("error") || lower.contains("failed") {
+                            warn!("[cloudflared] {}", line);
+                        }
+                        if lower.contains("registered tunnel connection") {
+                            if let Ok(mut guard) = conn_clone.lock() {
+                                if let Some(tx) = guard.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                        }
+                        if let Some(m) = QUICK_TUNNEL_URL_RE.find(&line) {
+                            if let Ok(mut guard) = tx_clone.lock() {
+                                if let Some(tx) = guard.take() {
+                                    let _ = tx.send(m.as_str().to_string());
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // Unused import helper keep clean
+        let _ = BufReader::new(tokio::io::empty());
+
+        match tokio::time::timeout(Duration::from_secs(20), url_rx).await {
+            Ok(Ok(public_url)) => {
+                if *self.generation.lock().unwrap() != my_gen {
+                    return Ok(self.state());
+                }
+                // Wait briefly for cloudflared edge QUIC registration + DoH propagation
+                // so Discord and Zen/Firefox never cache a premature NXDOMAIN error.
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn_rx).await;
+                if *self.generation.lock().unwrap() != my_gen {
+                    return Ok(self.state());
+                }
+                let ready = wait_for_tunnel_ready(&public_url, Duration::from_secs(6)).await;
+                if *self.generation.lock().unwrap() != my_gen {
+                    return Ok(self.state());
+                }
+                let ws_url = format!("{}/ws", public_url.replacen("https://", "wss://", 1));
+                info!("Zero-config signaling tunnel ready (verified={}): {}", ready, public_url);
+                let out = TunnelState {
+                    running: true,
+                    starting: false,
+                    binary_installed: true,
+                    public_url: Some(public_url),
+                    ws_url: Some(ws_url),
+                    error: None,
+                };
+                if let Ok(mut s) = self.state.lock() {
+                    *s = out.clone();
+                }
+                Ok(out)
+            }
+            _ => {
+                warn!("Quick tunnel did not return URL within 20s; stopping.");
+                self.stop_inner().await;
+                let msg = "No se pudo obtener URL de túnel Cloudflare en 20s (puedes seguir usando LAN o URL personalizada).".to_string();
+                if let Ok(mut s) = self.state.lock() {
+                    s.starting = false;
+                    s.running = false;
+                    s.error = Some(msg.clone());
+                }
+                Err(msg)
+            }
+        }
+    }
+
+    async fn stop_inner(&self) {
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.running = false;
+            s.starting = false;
+            s.public_url = None;
+            s.ws_url = None;
+        }
+    }
+
+    pub async fn stop(&self) {
+        let _lock = self.start_lock.lock().await;
+        {
+            let mut g = self.generation.lock().unwrap();
+            *g += 1;
+        }
+        self.stop_inner().await;
+    }
+}

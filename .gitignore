@@ -1,0 +1,7 @@
+node_modules/
+release-out/
+daemon/target/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Documentación // ScreenShare Enhanced</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <meta name="description" content="Documentación técnica de ScreenShare Enhanced: pipeline GPU zero-copy en Rust, str0m WebRTC P2P, malla Swarm entre espectadores, Relay HTTPS WebCodecs, seguridad y compilación." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="gold">
+  <div class="ambient-light light-top-left" aria-hidden="true"></div>
+  <div class="ambient-light light-mid-right" aria-hidden="true"></div>
+  <div class="ambient-light light-bottom-center" aria-hidden="true"></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a href="index.html" class="nav-pill" title="Volver a inicio">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M12 13V7M9 10l3-3 3 3"/></svg>
+        <span>ScreenShare Enhanced</span>
+      </a>
+      <a href="index.html#sec-install" class="nav-pill nav-pill-ghost"><span>Descargar</span></a>
+      <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced" target="_blank" rel="noopener" class="nav-pill nav-pill-ghost"><span>GitHub</span></a>
+    </div>
+    <div class="nav-right">
+      <div class="circles-tray open" role="group" aria-label="Selector de ambiente">
+        <button type="button" class="circle-btn active" data-theme="gold" title="Oro Obsidian"></button>
+        <button type="button" class="circle-btn" data-theme="cyber" title="Ciber P2P"></button>
+        <button type="button" class="circle-btn" data-theme="violet" title="Violeta Savin"></button>
+      </div>
+    </div>
+  </nav>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar" aria-label="Índice de documentación">
+      <div class="docs-side-title">Documentación</div>
+      <a href="#doc-inicio" class="docs-side-link active">Instalación y Activación</a>
+      <a href="#doc-pipeline" class="docs-side-link">Pipeline GPU Nativo</a>
+      <a href="#doc-modos" class="docs-side-link">P2P, Swarm y Relay</a>
+      <a href="#doc-seguridad" class="docs-side-link">Seguridad y Privacidad</a>
+      <a href="#doc-red" class="docs-side-link">Diagnóstico de Red / NAT</a>
+      <a href="#doc-compilar" class="docs-side-link">Compilar desde Fuente</a>
+    </aside>
+
+    <main class="docs-main">
+      <section class="docs-hero">
+        <div class="section-badge-tag">MANUAL TÉCNICO · v1.0.0</div>
+        <h1>Documentación de <span class="highlight">ScreenShare Enhanced</span></h1>
+        <p>
+          Guía completa de arquitectura, despliegue, escalado P2P en árbol entre espectadores, modelo de seguridad y resolución de problemas de red.
+        </p>
+      </section>
+
+      <section class="docs-card" id="doc-inicio">
+        <h2>1. Instalación y Activación (Standalone o CinemaCord)</h2>
+        <p>
+          ScreenShare Enhanced es un add-on <strong>opt-in</strong> (<code>defaultEnabled: false</code>): mientras no lo actives en <em>Ajustes → Plugins</em> y pulses el botón dorado de compartir, no arranca el daemon Rust ni abre ningún socket.
+        </p>
+        <h3>Ruta de instalación en Windows</h3>
+        <ul>
+          <li>Bundle desplegado: <code>%LOCALAPPDATA%\ScreenShareEnhanced\addon-dist\</code></li>
+          <li>Contenido: <code>addon-native.cjs</code>, <code>addon-renderer.js</code>, <code>addon-renderer.css</code>, <code>chain-loader.js</code>, <code>manifest.json</code> y <code>bin\screenshare-daemon.exe</code>.</li>
+          <li>Si <strong>CinemaCord</strong> o <strong>DiscordP2P</strong> ya instalaron <code>cloudflared.exe</code>, el daemon lo reutiliza automáticamente.</li>
+        </ul>
+        <h3>Ajustes principales en Discord</h3>
+        <ul>
+          <li><strong>Resolución / FPS / Bitrate:</strong> presets (<em>Automático</em>, <em>Cine</em>, <em>Gameplay</em>, <em>Texto</em>) con cambio en caliente desde el engranaje del PiP. Los 120 FPS solo se desbloquean si tu monitor los soporta; también incluye 80 FPS.</li>
+          <li><strong>Rich Presence:</strong> publica el estado de emisión con botón directo a la llamada (sin incluir nunca el <code>token=</code> secreto de la sala).</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-pipeline">
+        <h2>2. Pipeline GPU Zero-Copy (Windows)</h2>
+        <p>Todo el procesado de vídeo ocurre fuera de <code>Discord.exe</code> dentro de <code>screenshare-daemon.exe</code>:</p>
+        <ul>
+          <li><strong>Captura:</strong> Windows Graphics Capture (<code>WGC</code>) con filtro de ventanas reales para evitar capturar elementos del shell/overlays.</li>
+          <li><strong>Escalado y Color:</strong> <code>ID3D11VideoProcessor</code> convierte rango completo (<code>0–255</code>) a BT.709 Studio (<code>16–235</code>) en VRAM, evitando negros aplastados.</li>
+          <li><strong>Codificación HW:</strong> Media Foundation MFT con <code>NVENC</code> (NVIDIA), <code>AMF</code> (AMD) o <code>QSV</code> (Intel) emitiendo H.264 Annex-B.</li>
+          <li><strong>Reconfiguración en caliente:</strong> al cambiar FPS, resolución o bitrate se conserva el <code>D3D11Device</code>, <code>WGC</code> y el <code>stream_epoch</code> monotónico; solo se reconstruye el scaler+encoder y se fuerza un IDR para que los espectadores no sufran tirones.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-modos">
+        <h2>3. P2P Directo, Malla Swarm y Relay HTTPS</h2>
+        <div class="docs-table-wrap">
+          <table class="docs-table">
+            <thead>
+              <tr>
+                <th>Modo</th>
+                <th>Cuándo se usa</th>
+                <th>Subida del host</th>
+                <th>Latencia</th>
+                <th>IP pública visible</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>P2P Directo (<code>str0m</code>)</strong></td>
+                <td>Primeros 6 espectadores (siempre prioritario)</td>
+                <td>1 flujo por viewer (máx. 6)</td>
+                <td>Mínima</td>
+                <td>Sí (WebRTC)</td>
+              </tr>
+              <tr>
+                <td><strong>Malla Swarm P2P</strong></td>
+                <td>A partir del 7.º espectador</td>
+                <td>0 adicional en host</td>
+                <td>Muy baja (+1 salto)</td>
+                <td>Sí (entre pares)</td>
+              </tr>
+              <tr>
+                <td><strong>Relay HTTPS (WebCodecs)</strong></td>
+                <td>Botón manual o fallo ICE real (CGNAT/VPN)</td>
+                <td>Reutiliza el túnel Cloudflare</td>
+                <td>Media</td>
+                <td>No (oculta)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Cómo funciona el árbol Swarm auto-reparable</h3>
+        <ul>
+          <li><code>HOST_DIRECT_LIMIT = 6</code>: garantiza que el host nunca sature su subida doméstica.</li>
+          <li><code>MAX_CHILDREN_PER_VIEWER = 3</code>: cada espectador que ya decodifica vídeo (<code>stream-ready</code>) puede reenviar su <code>MediaStream</code> (o <code>canvas.captureStream(60)</code> en modo Relay) hasta a 3 compañeros mediante <code>swarm-offer</code> / <code>swarm-answer</code> / <code>swarm-ice</code>.</li>
+          <li>Capacidad exponencial: nivel 1 = 6, nivel 2 = 18 (24 total), nivel 3 = 54 (78 total).</li>
+          <li>Cuando un padre abandona la sala, el servidor envía <code>swarm-parent-left</code> a sus hijos, que envían <code>swarm-reattach</code> para promocionar al slot directo o engancharse a otro espectador sano.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-seguridad">
+        <h2>4. Modelo de Seguridad y Privacidad</h2>
+        <ul>
+          <li><strong>Router de control aislado:</strong> escucha únicamente en <code>127.0.0.1</code>, exige header <code>x-screenshare-token</code> y <strong>no expone CORS permisivo</strong> (las llamadas salen desde el proceso principal de Electron, no desde fetch del navegador).</li>
+          <li><strong>Protección anti-DoS en <code>/ws</code>:</strong> rate-limit deslizante de <code>20</code> conexiones por cada <code>10s</code> (<code>HTTP 429</code>) y tope global de <code>100</code> peers por sala (<code>HTTP 503</code>).</li>
+          <li><strong>Tokens criptográficos:</strong> <code>join_token</code> de 128 bits y <code>host_token</code> de 192 bits comparados con <code>constant_time_eq</code>.</li>
+          <li><strong>Transparencia de IPs:</strong> en P2P/Swarm las IPs se comparten entre pares por naturaleza de ICE/WebRTC; usa <strong>Relay HTTPS</strong> cuando quieras ocultar la IP pública detrás de Cloudflare.</li>
+          <li><strong>Rich Presence:</strong> el botón de actividad enlaza únicamente al canal de voz de Discord y nunca incluye el token secreto de visualización.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-red">
+        <h2>5. Diagnóstico de Red, DNS y NAT</h2>
+        <p>En el visor web pulsa <strong>📊 Stats</strong> para ver los candidatos ICE reales:</p>
+        <ul>
+          <li><code>ICE loc: h: s: r:</code> — si <code>s:0</code> en tu lado, tu VPN o firewall corporativo bloquea UDP/STUN.</li>
+          <li><code>ICE rem: s:0</code> — el host no pudo descubrir su IP pública STUN.</li>
+          <li><strong>Error "Servidor no encontrado" en <code>trycloudflare.com</code>:</strong> resuelto en v1.0.0 verificando el registro por DoH (<code>1.1.1.1/dns-query</code>) y esperando <code>registered tunnel connection</code> antes de publicar el enlace.</li>
+          <li><strong>En misma red LAN:</strong> desde el engranaje del PiP → <em>Avanzado</em> → <strong>Copiar enlace local (LAN)</strong>.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-compilar">
+        <h2>6. Compilar y Probar desde Código Fuente</h2>
+        <p>Requisitos: Node.js 20+, Rust (<code>cargo</code> toolchain MSVC en Windows) y acceso a PowerShell.</p>
+        <pre><code>npm install
+npm run typecheck
+cargo test --manifest-path daemon/Cargo.toml
+cargo build --release --manifest-path daemon/Cargo.toml
+npm run build:addon</code></pre>
+        <p>El paquete final listo para instalar se genera en <code>release-out/addon-dist/</code>.</p>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

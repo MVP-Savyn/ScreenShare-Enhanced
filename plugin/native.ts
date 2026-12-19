@@ -1,0 +1,442 @@
+import { ConnectSrc, CspPolicies, ImageAndMediaSrc } from "@main/csp";
+import { app, BrowserWindow, desktopCapturer, shell, type IpcMainInvokeEvent } from "electron";
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { AudioStatus, AudioTarget, DaemonSessionInfo, NativeCaptureSource, RoomInfo, SystemCapabilities } from "./types.ts";
+
+// Extend CSP additively so local daemon WS/HTTP and Cloudflare Quick Tunnel signaling work cleanly
+CspPolicies["http://127.0.0.1:*"] = ConnectSrc;
+CspPolicies["ws://127.0.0.1:*"] = ConnectSrc;
+CspPolicies["https://*.trycloudflare.com"] = [...ConnectSrc, ...ImageAndMediaSrc];
+CspPolicies["wss://*.trycloudflare.com"] = ConnectSrc;
+
+interface DaemonHandle {
+    child: ChildProcess;
+    info: DaemonSessionInfo;
+}
+
+let daemonHandle: DaemonHandle | null = null;
+let daemonStartPromise: Promise<DaemonSessionInfo> | null = null;
+let pipWindow: BrowserWindow | null = null;
+
+function resolveDaemonBinary(): string | null {
+    const exe = process.platform === "win32" ? "screenshare-daemon.exe" : "screenshare-daemon";
+    const localAppData = process.env.LOCALAPPDATA || path.join(app.getPath("home"), "AppData", "Local");
+    const candidates = [
+        path.join(__dirname, "bin", exe),
+        path.join(localAppData, "ScreenShareEnhanced", "bin", exe),
+        path.join(localAppData, "CinemaCord", "bin", exe),
+        path.resolve(__dirname, "..", "daemon", "target", "release", exe),
+        path.resolve(__dirname, "..", "daemon", "target", "debug", exe)
+    ];
+    for (const c of candidates) {
+        try {
+            if (fs.existsSync(c)) return c;
+        } catch {}
+    }
+    return null;
+}
+
+async function ensureDaemon(): Promise<DaemonSessionInfo> {
+    if (daemonHandle && !daemonHandle.child.killed && daemonHandle.child.exitCode === null) {
+        return daemonHandle.info;
+    }
+    if (daemonStartPromise) return daemonStartPromise;
+
+    daemonStartPromise = (async () => {
+        const bin = resolveDaemonBinary();
+        if (!bin) {
+            throw new Error(
+                "No se encontró screenshare-daemon. Compila con `npm run build:daemon` o reinstala el módulo en CinemaCord."
+            );
+        }
+
+        const token = crypto.randomBytes(32).toString("hex");
+        const child = spawn(
+            bin,
+            ["--port", "0", "--control-port", "0", "--parent-pid", String(process.pid)],
+            {
+                env: {
+                    ...process.env,
+                    SCREENSHARE_DAEMON_TOKEN: token
+                },
+                stdio: ["pipe", "pipe", "pipe"],
+                windowsHide: true
+            }
+        );
+
+        const readyInfo = await new Promise<DaemonSessionInfo>((resolve, reject) => {
+            let stdoutBuf = "";
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    try { child.kill(); } catch {}
+                    reject(new Error("Tiempo de espera agotado iniciando screenshare-daemon."));
+                }
+            }, 10_000);
+
+            child.stdout?.on("data", chunk => {
+                stdoutBuf += String(chunk);
+                const nl = stdoutBuf.indexOf("\n");
+                if (nl >= 0 && !settled) {
+                    const line = stdoutBuf.slice(0, nl).trim();
+                    try {
+                        const parsed = JSON.parse(line);
+                        if (parsed && parsed.ready && parsed.controlPort && parsed.mediaPort) {
+                            settled = true;
+                            clearTimeout(timer);
+                            resolve({
+                                controlPort: Number(parsed.controlPort),
+                                mediaPort: Number(parsed.mediaPort),
+                                token,
+                                discordPid: process.pid,
+                                version: String(parsed.version || "0.1.0")
+                            });
+                        }
+                    } catch {}
+                }
+            });
+
+            child.once("error", err => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            });
+
+            child.once("exit", code => {
+                daemonHandle = null;
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(new Error(`screenshare-daemon terminó inesperadamente (code=${code})`));
+                }
+            });
+        });
+
+        daemonHandle = { child, info: readyInfo };
+        return readyInfo;
+    })();
+
+    try {
+        return await daemonStartPromise;
+    } finally {
+        daemonStartPromise = null;
+    }
+}
+
+async function daemonFetch<T>(
+    info: DaemonSessionInfo,
+    method: "GET" | "POST",
+    route: string,
+    body?: unknown
+): Promise<T> {
+    const res = await fetch(`http://127.0.0.1:${info.controlPort}${route}`, {
+        method,
+        headers: {
+            "X-ScreenShare-Token": info.token,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {})
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`Daemon ${route} HTTP ${res.status}: ${text}`);
+    }
+    return (await res.json()) as T;
+}
+
+function stopDaemonSync(): void {
+    if (!daemonHandle) return;
+    try {
+        daemonHandle.child.stdin?.end();
+        daemonHandle.child.kill();
+    } catch {}
+    daemonHandle = null;
+}
+
+app.once("before-quit", () => {
+    stopDaemonSync();
+    if (pipWindow && !pipWindow.isDestroyed()) {
+        try { pipWindow.destroy(); } catch {}
+    }
+    pipWindow = null;
+});
+
+function parseHwndFromElectronId(id: string): number {
+    // Electron formats window IDs as "window:<hwnd>:0"
+    const m = id.match(/^window:(\d+)/);
+    return m ? Number(m[1]) : 0;
+}
+
+export async function startDaemon(_ev: IpcMainInvokeEvent): Promise<DaemonSessionInfo> {
+    return ensureDaemon();
+}
+
+export async function stopDaemon(_ev: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    if (daemonHandle) {
+        try {
+            await daemonFetch(daemonHandle.info, "POST", "/api/room/close");
+        } catch {}
+    }
+    stopDaemonSync();
+    return { ok: true };
+}
+
+export async function getCapabilities(_ev: IpcMainInvokeEvent): Promise<SystemCapabilities> {
+    const info = await ensureDaemon();
+    return daemonFetch<SystemCapabilities>(info, "GET", "/api/capabilities");
+}
+
+function safeDataUrl(img: { isEmpty?: () => boolean; toDataURL?: () => string } | null | undefined): string | undefined {
+    if (!img) return undefined;
+    try {
+        if (typeof img.isEmpty === "function" && img.isEmpty()) return undefined;
+        const url = img.toDataURL?.();
+        if (url && url.startsWith("data:image/") && url.length > 96) return url;
+    } catch {}
+    return undefined;
+}
+
+const JUNK_WINDOW_TITLE_RE = /^(|barra de men[uú]s|menu bar|program manager|taskbar|barra de tareas|windows input experience|microsoft text input application|default ime|msctfime ui|nvidia geforce overlay|main\.wnd|desktop|window|mesa|dock|ilha din[aâ]mica|isla din[aá]mica|dynamic island)$/i;
+const SHELL_PROCESS_RE = /^(searchhost|shellexperiencehost|startmenuexperiencehost|textinputhost|lockapp|dwm|wacos|rainmeter|wallpaper32|wallpaper64|lively|translucenttb|seelenui|yasb)(\.exe)?$/i;
+
+export async function listCaptureSources(_ev: IpcMainInvokeEvent): Promise<{
+    sources: NativeCaptureSource[];
+    discordPid: number;
+    processLoopbackSupported: boolean;
+}> {
+    const info = await ensureDaemon();
+    const [caps, nativeResp, electronSources] = await Promise.all([
+        daemonFetch<SystemCapabilities>(info, "GET", "/api/capabilities"),
+        daemonFetch<{ sources: NativeCaptureSource[] }>(info, "GET", "/api/sources").catch(() => ({ sources: [] })),
+        desktopCapturer.getSources({
+            types: ["screen", "window"],
+            thumbnailSize: { width: 480, height: 270 },
+            fetchWindowIcons: true
+        }).catch(() => [])
+    ]);
+
+    const byHwnd = new Map<number, NativeCaptureSource>();
+    const byTitle = new Map<string, NativeCaptureSource>();
+    for (const s of nativeResp.sources) {
+        if (s.hwnd) byHwnd.set(s.hwnd, s);
+        if (s.title) byTitle.set(s.title.toLowerCase(), s);
+    }
+
+    const nativeWindows = nativeResp.sources.filter(s => s.kind === "window");
+    const useStrictNativeFilter = process.platform === "win32" && nativeWindows.length > 0;
+
+    const merged: NativeCaptureSource[] = [];
+    const seenIds = new Set<string>();
+    for (const eSrc of electronSources) {
+        const isScreen = eSrc.id.startsWith("screen:");
+        const rawTitle = String(eSrc.name || "").trim();
+        if (!isScreen && JUNK_WINDOW_TITLE_RE.test(rawTitle)) continue;
+
+        const hwnd = isScreen ? 0 : parseHwndFromElectronId(eSrc.id);
+        const match = (!isScreen && hwnd && byHwnd.get(hwnd))
+            || (!isScreen && byTitle.get(rawTitle.toLowerCase()))
+            || null;
+
+        // On Windows, strictly drop any window that isn't a real Alt+Tab application window!
+        // This eliminates WacOS overlays ("Mesa", "Dock", "Ilha Dinâmica", "Barra de menus"), widgets, and shells.
+        if (!isScreen && useStrictNativeFilter && !match) continue;
+        if (match?.processName && SHELL_PROCESS_RE.test(match.processName)) continue;
+
+        const resolvedTitle = String(match?.title || rawTitle || (isScreen ? "Pantalla" : "")).trim();
+        if (!isScreen && (!resolvedTitle || JUNK_WINDOW_TITLE_RE.test(resolvedTitle))) continue;
+        if (!isScreen && seenIds.has(eSrc.id)) continue;
+        seenIds.add(eSrc.id);
+
+        const thumb = safeDataUrl(eSrc.thumbnail as any);
+        const icon = safeDataUrl(eSrc.appIcon as any);
+        if (!isScreen && !thumb && !match) continue;
+
+        merged.push({
+            id: match?.id || eSrc.id,
+            electronSourceId: eSrc.id,
+            kind: isScreen ? "screen" : "window",
+            title: resolvedTitle,
+            pid: match?.pid || 0,
+            width: match?.width || 0,
+            height: match?.height || 0,
+            x: match?.x || 0,
+            y: match?.y || 0,
+            isPrimary: match?.isPrimary || false,
+            hwnd: match?.hwnd || hwnd,
+            processName: match?.processName || null,
+            refreshHz: match?.refreshHz || 0,
+            thumbnailDataUrl: thumb,
+            appIconDataUrl: icon
+        });
+    }
+
+    // Also copy detected refreshHz, real HMONITOR handle (hwnd), and native resolution onto Electron screen entries cleanly
+    const nativeScreens = nativeResp.sources.filter(s => s.kind === "screen");
+    let screenIdx = 0;
+    for (const item of merged) {
+        if (item.kind === "screen") {
+            const ns = nativeScreens[screenIdx++];
+            if (ns) {
+                if (ns.refreshHz) item.refreshHz = ns.refreshHz;
+                const parsedHmon = Number(String(ns.id || "").match(/^screen:(\d+)/)?.[1] || 0);
+                if (ns.hwnd) item.hwnd = ns.hwnd;
+                else if (parsedHmon > 0) item.hwnd = parsedHmon;
+                if (ns.width) item.width = ns.width;
+                if (ns.height) item.height = ns.height;
+                if (ns.isPrimary) item.isPrimary = true;
+            }
+        }
+    }
+
+    // Screens first, then windows (prioritize ones with real thumbnails and native PID)
+    merged.sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === "screen" ? -1 : 1;
+        if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+        if (a.kind === "window") {
+            const aScore = (a.thumbnailDataUrl ? 2 : 0) + (a.pid ? 1 : 0);
+            const bScore = (b.thumbnailDataUrl ? 2 : 0) + (b.pid ? 1 : 0);
+            if (aScore !== bScore) return bScore - aScore;
+        }
+        return a.title.localeCompare(b.title);
+    });
+
+    return {
+        sources: merged,
+        discordPid: process.pid,
+        processLoopbackSupported: caps.processLoopbackSupported
+    };
+}
+
+export async function createRoom(
+    _ev: IpcMainInvokeEvent,
+    payload: { hostName?: string; profile?: string; sourceTitle?: string; preferTunnel?: boolean }
+): Promise<{ room: RoomInfo; daemon: DaemonSessionInfo }> {
+    const daemon = await ensureDaemon();
+    const room = await daemonFetch<RoomInfo>(daemon, "POST", "/api/room/create", payload);
+    return { room, daemon };
+}
+
+export async function closeRoom(_ev: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    if (!daemonHandle) return { ok: true };
+    try {
+        await daemonFetch(daemonHandle.info, "POST", "/api/room/close");
+    } catch {}
+    return { ok: true };
+}
+
+export async function uploadRoomPreview(
+    _ev: IpcMainInvokeEvent,
+    dataUrl: string
+): Promise<{ ok: boolean }> {
+    if (!daemonHandle || !dataUrl || !dataUrl.startsWith("data:image/")) {
+        return { ok: false };
+    }
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return { ok: false };
+    const buf = Buffer.from(dataUrl.slice(comma + 1), "base64");
+    if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return { ok: false };
+    try {
+        const res = await fetch(`http://127.0.0.1:${daemonHandle.info.controlPort}/api/room/preview`, {
+            method: "POST",
+            headers: {
+                "X-ScreenShare-Token": daemonHandle.info.token,
+                "Content-Type": "image/jpeg"
+            },
+            body: buf
+        });
+        return { ok: res.ok };
+    } catch {
+        return { ok: false };
+    }
+}
+
+export async function startAudioLoopback(
+    _ev: IpcMainInvokeEvent,
+    target: AudioTarget
+): Promise<AudioStatus> {
+    const info = await ensureDaemon();
+    return daemonFetch<AudioStatus>(info, "POST", "/api/audio/start", { target });
+}
+
+export async function stopAudioLoopback(_ev: IpcMainInvokeEvent): Promise<AudioStatus | null> {
+    if (!daemonHandle) return null;
+    try {
+        return await daemonFetch<AudioStatus>(daemonHandle.info, "POST", "/api/audio/stop");
+    } catch {
+        return null;
+    }
+}
+
+export async function startNativeStream(
+    _ev: IpcMainInvokeEvent,
+    payload: { kind: "screen" | "window"; hwnd: number; width: number; height: number; fps: number; bitrateBps: number }
+): Promise<{ ok: boolean; stats?: any; error?: string }> {
+    const info = await ensureDaemon();
+    return daemonFetch(info, "POST", "/api/stream/start", payload);
+}
+
+export async function stopNativeStream(_ev: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    if (!daemonHandle) return { ok: true };
+    try {
+        return await daemonFetch(daemonHandle.info, "POST", "/api/stream/stop");
+    } catch {
+        return { ok: true };
+    }
+}
+
+export async function getNativeStreamStats(_ev: IpcMainInvokeEvent): Promise<any> {
+    if (!daemonHandle) return { running: false, viewers: 0 };
+    try {
+        return await daemonFetch(daemonHandle.info, "GET", "/api/stream/stats");
+    } catch {
+        return { running: false, viewers: 0 };
+    }
+}
+
+export async function updateNativeStreamConfig(
+    _ev: IpcMainInvokeEvent,
+    payload: { width?: number; height?: number; fps?: number; bitrateBps?: number }
+): Promise<{ ok: boolean }> {
+    if (!daemonHandle) return { ok: false };
+    try {
+        return await daemonFetch(daemonHandle.info, "POST", "/api/stream/config", payload);
+    } catch {
+        return { ok: false };
+    }
+}
+
+export async function openExternalUrl(_ev: IpcMainInvokeEvent, url: string): Promise<{ ok: boolean }> {
+    if (/^https?:\/\//i.test(url)) {
+        await shell.openExternal(url);
+        return { ok: true };
+    }
+    return { ok: false };
+}
+
+export async function openPopoutPip(_ev: IpcMainInvokeEvent, url: string): Promise<{ ok: boolean }> {
+    if (!/^https?:\/\//i.test(url)) return { ok: false };
+    if (pipWindow && !pipWindow.isDestroyed()) {
+        await pipWindow.loadURL(url);
+        pipWindow.show();
+        pipWindow.focus();
+        return { ok: true };
+    }
+    pipWindow = new BrowserWindow({
+        width: 640,
+        height: 360,
+        alwaysOnTop: true,
+        autoHideMenuBar: true,
+        backgroundColor: "#090b10",
+        title: "ScreenShare Enhanced — P2P"
+    });
+    pipWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    pipWindow.on("closed", () => { pipWindow = null; });
+    await pipWindow.loadURL(url);
+    return { ok: true };
+}

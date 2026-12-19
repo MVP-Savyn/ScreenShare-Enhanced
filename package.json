@@ -1,0 +1,21 @@
+{
+  "name": "screenshare-enhanced",
+  "version": "0.1.0",
+  "private": true,
+  "description": "P2P WebRTC ScreenShare plugin for Discord (Vencord/Equicord & CinemaCord companion) with native Rust capture & per-process WASAPI audio loopback — zero Discord streaming API usage.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:daemon": "cargo build --release --manifest-path daemon/Cargo.toml",
+    "build:daemon:debug": "cargo build --manifest-path daemon/Cargo.toml",
+    "build:addon": "node addon/build-addon.mjs",
+    "build:all": "npm run build:daemon && npm run build:addon",
+    "test:daemon": "cargo test --manifest-path daemon/Cargo.toml",
+    "dev:daemon": "cargo run --manifest-path daemon/Cargo.toml -- --port 8765 --control-port 8766"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
