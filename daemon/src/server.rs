@@ -77,6 +77,7 @@ pub fn build_control_router(state: AppState) -> Router {
         .route("/api/stream/stop", post(api_stream_stop))
         .route("/api/stream/stats", get(api_stream_stats))
         .route("/api/stream/config", post(api_stream_config))
+        .route("/api/stream/preview-ws", get(api_stream_preview_ws))
         .route("/api/tunnel/start", post(api_tunnel_start))
         .route("/api/tunnel/stop", post(api_tunnel_stop))
         .route("/api/tunnel/status", get(api_tunnel_status))
@@ -582,7 +583,7 @@ async fn api_stream_stop(State(state): State<AppState>, headers: HeaderMap) -> R
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
-    state.media_rtc.set_streamer(None).await;
+    state.media_rtc.stop_streamer().await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -668,6 +669,85 @@ struct TokenQuery {
     token: Option<String>,
 }
 
+async fn api_stream_preview_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized();
+    }
+    ws.on_upgrade(move |mut socket| async move {
+        #[cfg(windows)]
+        {
+            let Some(streamer) = state.media_rtc.streamer().await else {
+                let _ = socket.close().await;
+                return;
+            };
+            let mut vrx = streamer.subscribe();
+            streamer.request_keyframe();
+            let mut waited_kf = false;
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(12);
+
+            let fwd = tokio::spawn(async move {
+                loop {
+                    let pkt = match vrx.recv().await {
+                        Ok(p) => p,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            waited_kf = false;
+                            streamer.request_keyframe();
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if !waited_kf {
+                        if !pkt.is_keyframe {
+                            streamer.request_keyframe();
+                            continue;
+                        }
+                        waited_kf = true;
+                    }
+                    let mut buf = Vec::with_capacity(9 + pkt.data.len());
+                    buf.push(if pkt.is_keyframe { 1u8 } else { 0u8 });
+                    buf.extend_from_slice(&pkt.pts_us.to_le_bytes());
+                    buf.extend_from_slice(&pkt.data);
+                    match tx.try_send(buf) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            waited_kf = false;
+                            streamer.request_keyframe();
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            });
+
+            loop {
+                tokio::select! {
+                    Some(bin) = rx.recv() => {
+                        if socket.send(Message::Binary(bin.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    inc = socket.recv() => {
+                        match inc {
+                            Some(Ok(Message::Close(_))) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            fwd.abort();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = state;
+            let _ = socket.close().await;
+        }
+    })
+}
+
 async fn api_audio_ws(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -714,7 +794,7 @@ async fn api_room_close(State(state): State<AppState>, headers: HeaderMap) -> Re
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
-    state.media_rtc.set_streamer(None).await;
+    state.media_rtc.stop_streamer().await;
     state.hub.close_all("El host ha cerrado la transmisión.");
     state.audio.stop();
     state.tunnel.stop().await;

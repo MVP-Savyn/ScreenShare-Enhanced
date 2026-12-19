@@ -201,7 +201,7 @@ async fn main() {
     let _ = tokio::join!(pub_srv, ctrl_srv);
 
     info!("Shutting down screenshare-daemon cleanly...");
-    media_rtc.set_streamer(None).await;
+    media_rtc.stop_streamer().await;
     hub.close_all("El sidecar de ScreenShare Enhanced se ha cerrado.");
     audio.stop();
     tunnel.stop().await;

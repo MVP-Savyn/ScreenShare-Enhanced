@@ -3,18 +3,27 @@
 //! Feeds zero-copy hardware-encoded H.264 Annex-B packets from `LiveGpuStreamer` (NVENC/AMF/QSV)
 //! directly to browser viewers over encrypted DTLS/SRTP UDP P2P — zero video CPU inside Discord.exe!
 
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use str0m::change::SdpPendingOffer;
-use str0m::media::{Direction, MediaKind, MediaTime, Mid, Pt};
-use str0m::net::{Protocol, Receive};
-use str0m::{Candidate, Event, Input, Output, Rtc};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
+use str0m::change::SdpPendingOffer;
+#[cfg(windows)]
+use str0m::media::{Direction, MediaKind, MediaTime, Mid, Pt};
+#[cfg(windows)]
+use str0m::net::{Protocol, Receive};
+#[cfg(windows)]
+use str0m::{Candidate, Event, Input, Output, Rtc};
+#[cfg(windows)]
+use tokio::net::UdpSocket;
+
+#[cfg(windows)]
 use crate::platform::windows::gpu_pipeline::{EncodedVideoPacket, LiveGpuStreamer};
 use crate::signaling::SignalingRoom;
 use crate::utils::detect_lan_ip;
@@ -25,12 +34,59 @@ pub enum PeerSignal {
     Close,
 }
 
+#[cfg(windows)]
 pub struct MediaRtcHub {
     streamer: tokio::sync::RwLock<Option<Arc<LiveGpuStreamer>>>,
     peers: DashMap<String, mpsc::UnboundedSender<PeerSignal>>,
     peer_names: DashMap<String, String>,
 }
 
+#[cfg(not(windows))]
+pub struct MediaRtcHub {
+    peer_names: DashMap<String, String>,
+}
+
+#[cfg(not(windows))]
+impl MediaRtcHub {
+    pub fn new() -> Self {
+        Self {
+            peer_names: DashMap::new(),
+        }
+    }
+    pub async fn is_active(&self) -> bool {
+        false
+    }
+    pub fn peer_count(&self) -> usize {
+        self.peer_names.len()
+    }
+    pub fn peer_names(&self) -> Vec<String> {
+        self.peer_names.iter().map(|e| e.value().clone()).collect()
+    }
+    pub fn mark_peer_relay(&self, peer_id: &str, viewer_name: String) {
+        self.peer_names.insert(peer_id.to_string(), format!("{viewer_name} (Relay)"));
+    }
+    pub fn mark_peer_swarm(&self, peer_id: &str, viewer_name: String) {
+        self.peer_names.insert(peer_id.to_string(), format!("{viewer_name} (Swarm)"));
+    }
+    pub fn forward_answer(&self, _peer_id: &str, _sdp: String) -> bool {
+        false
+    }
+    pub fn forward_candidate(&self, _peer_id: &str, _candidate: String) -> bool {
+        false
+    }
+    pub fn remove_peer(&self, peer_id: &str) {
+        self.peer_names.remove(peer_id);
+    }
+    pub fn close_all_peers(&self) {
+        self.peer_names.clear();
+    }
+    pub async fn spawn_viewer_peer(&self, _peer_id: String, _room: Arc<SignalingRoom>) -> bool {
+        false
+    }
+    pub async fn stop_streamer(&self) {}
+}
+
+#[cfg(windows)]
 impl MediaRtcHub {
     pub fn new() -> Self {
         Self {
@@ -43,6 +99,10 @@ impl MediaRtcHub {
     pub async fn set_streamer(&self, s: Option<Arc<LiveGpuStreamer>>) {
         self.close_all_peers();
         *self.streamer.write().await = s;
+    }
+
+    pub async fn stop_streamer(&self) {
+        self.set_streamer(None).await;
     }
 
     pub async fn streamer(&self) -> Option<Arc<LiveGpuStreamer>> {
@@ -140,6 +200,7 @@ impl MediaRtcHub {
 }
 
 /// Sends RFC 5389 STUN Binding Requests to multiple servers in parallel to learn our public IP:port fast (~30ms).
+#[cfg(windows)]
 async fn stun_discover_srflx(socket: &UdpSocket) -> Option<SocketAddr> {
     let stun_hosts = [
         "stun.l.google.com:19302",
@@ -219,6 +280,7 @@ fn parse_stun_xor_mapped_addr(pkt: &[u8]) -> Option<SocketAddr> {
     None
 }
 
+#[cfg(windows)]
 async fn run_viewer_peer_loop(
     peer_id: String,
     room: Arc<SignalingRoom>,
@@ -374,13 +436,58 @@ async fn run_viewer_peer_loop(
             }
         }
 
-        // 2. Drive timeout, UDP packets, signaling messages, and live NVENC H.264 frames
+        // 2. Drive timeout, UDP packets, signaling messages, and live NVENC H.264 frames.
+        // CRITICAL: guard `video_rx.recv()` with `if connected` so 60–120 FPS frames NEVER starve
+        // str0m's ICE/STUN/DTLS handshake timers while connecting!
         let now = Instant::now();
-        let sleep_dur = next_timeout.saturating_duration_since(now).min(Duration::from_millis(50));
+        if now >= next_timeout {
+            let _ = rtc.handle_input(Input::Timeout(now));
+            continue;
+        }
+        let sleep_dur = next_timeout.saturating_duration_since(now).min(Duration::from_millis(25));
 
         tokio::select! {
+            biased;
             _ = tokio::time::sleep(sleep_dur) => {
                 let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+            }
+            sig = sig_rx.recv() => {
+                match sig {
+                    Some(PeerSignal::Answer(sdp_str)) => {
+                        if let Some(pending) = pending_opt.take() {
+                            match str0m::change::SdpAnswer::from_sdp_string(&sdp_str) {
+                                Ok(ans) => {
+                                    if let Err(e) = rtc.sdp_api().accept_answer(pending, ans) {
+                                        tracing::warn!("[str0m] accept_answer failed for {peer_id}: {e}");
+                                    } else {
+                                        tracing::info!("[str0m] Accepted SDP answer from {peer_id}");
+                                        let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("[str0m] Invalid SDP answer from {peer_id}: {e}");
+                                }
+                            }
+                        }
+                    }
+                    Some(PeerSignal::IceCandidate(cand_str)) => {
+                        let trimmed = cand_str.trim();
+                        let normalized = trimmed.strip_prefix("a=").unwrap_or(trimmed);
+                        match Candidate::from_sdp_string(normalized) {
+                            Ok(c) => {
+                                tracing::info!("[str0m] Added remote candidate for {peer_id}: {normalized}");
+                                rtc.add_remote_candidate(c);
+                                let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+                            }
+                            Err(e) => {
+                                tracing::debug!("[str0m] Ignored remote candidate from {peer_id} ({e}): {normalized}");
+                            }
+                        }
+                    }
+                    Some(PeerSignal::Close) | None => {
+                        return Ok(());
+                    }
+                }
             }
             recv_res = socket.recv_from(&mut udp_buf) => {
                 if let Ok((n, src)) = recv_res {
@@ -402,44 +509,7 @@ async fn run_viewer_peer_loop(
                     }
                 }
             }
-            sig = sig_rx.recv() => {
-                match sig {
-                    Some(PeerSignal::Answer(sdp_str)) => {
-                        if let Some(pending) = pending_opt.take() {
-                            match str0m::change::SdpAnswer::from_sdp_string(&sdp_str) {
-                                Ok(ans) => {
-                                    if let Err(e) = rtc.sdp_api().accept_answer(pending, ans) {
-                                        tracing::warn!("[str0m] accept_answer failed for {peer_id}: {e}");
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("[str0m] Invalid SDP answer from {peer_id}: {e}");
-                                }
-                            }
-                        }
-                    }
-                    Some(PeerSignal::IceCandidate(cand_str)) => {
-                        let trimmed = cand_str.trim();
-                        let normalized = trimmed.strip_prefix("a=").unwrap_or(trimmed);
-                        match Candidate::from_sdp_string(normalized) {
-                            Ok(c) => {
-                                tracing::debug!("[str0m] Added remote candidate for {peer_id}: {normalized}");
-                                rtc.add_remote_candidate(c);
-                            }
-                            Err(e) => {
-                                tracing::debug!("[str0m] Ignored remote candidate from {peer_id} ({e}): {normalized}");
-                            }
-                        }
-                    }
-                    Some(PeerSignal::Close) | None => {
-                        return Ok(());
-                    }
-                }
-            }
-            pkt_res = video_rx.recv() => {
-                if !connected {
-                    continue;
-                }
+            pkt_res = video_rx.recv(), if connected => {
                 let pkt = match pkt_res {
                     Ok(p) => p,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -479,7 +549,7 @@ async fn run_viewer_peer_loop(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

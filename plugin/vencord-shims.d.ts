@@ -41,6 +41,9 @@ declare module "electron" {
     export const shell: {
         openExternal(url: string): Promise<void>;
     };
+    export const systemPreferences: {
+        getMediaAccessStatus?(mediaType: "microphone" | "camera" | "screen"): "not-determined" | "granted" | "denied" | "restricted" | "unknown";
+    };
     export class BrowserWindow {
         constructor(options?: any);
         webContents: {

@@ -1,0 +1,144 @@
+name: Build & Release ScreenShare Enhanced (Win / macOS / Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v1.1.0)"
+        required: false
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Install deps, test daemon, build release & addon
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          cargo test --manifest-path daemon/Cargo.toml
+          cargo build --release --manifest-path daemon/Cargo.toml
+          node addon/build-addon.mjs
+      - name: Package Windows x64 zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-out/pkg | Out-Null
+          Compress-Archive -Path "release-out/addon-dist/*" -DestinationPath "release-out/pkg/ScreenShareEnhanced-win-x64.zip" -CompressionLevel Optimal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: release-out/pkg/ScreenShareEnhanced-win-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Install deps & build Universal macOS daemon (arm64 + x86_64)
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          cargo build --release --manifest-path daemon/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path daemon/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p daemon/target/release
+          lipo -create \
+            daemon/target/aarch64-apple-darwin/release/screenshare-daemon \
+            daemon/target/x86_64-apple-darwin/release/screenshare-daemon \
+            -output daemon/target/release/screenshare-daemon
+          chmod 755 daemon/target/release/screenshare-daemon
+          node addon/build-addon.mjs
+      - name: Package macOS Universal zip & tar.gz
+        run: |
+          mkdir -p release-out/pkg
+          cp docs/install.sh release-out/addon-dist/install.sh
+          chmod 755 release-out/addon-dist/install.sh release-out/addon-dist/bin/screenshare-daemon
+          (cd release-out/addon-dist && zip -r ../pkg/ScreenShareEnhanced-macos-universal.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos
+          path: release-out/pkg/ScreenShareEnhanced-macos-universal.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Install Linux deps & build daemon + addon
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          cargo test --manifest-path daemon/Cargo.toml
+          cargo build --release --manifest-path daemon/Cargo.toml --target x86_64-unknown-linux-gnu
+          mkdir -p daemon/target/release
+          cp daemon/target/x86_64-unknown-linux-gnu/release/screenshare-daemon daemon/target/release/screenshare-daemon
+          chmod 755 daemon/target/release/screenshare-daemon
+          node addon/build-addon.mjs
+      - name: Package Linux x64 tar.gz & zip
+        run: |
+          mkdir -p release-out/pkg
+          cp docs/install.sh release-out/addon-dist/install.sh
+          chmod 755 release-out/addon-dist/install.sh release-out/addon-dist/bin/screenshare-daemon
+          (cd release-out/addon-dist && tar -czf ../pkg/ScreenShareEnhanced-linux-x64.tar.gz .)
+          (cd release-out/addon-dist && zip -r ../pkg/ScreenShareEnhanced-linux-x64.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux
+          path: |
+            release-out/pkg/ScreenShareEnhanced-linux-x64.tar.gz
+            release-out/pkg/ScreenShareEnhanced-linux-x64.zip
+
+  publish-release:
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.1.0' }}
+        run: |
+          set -e
+          FILES=$(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \))
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" $FILES \
+              --repo "${{ github.repository }}" \
+              --title "ScreenShare Enhanced $TAG" \
+              --notes "Paquetes multiplataforma (Windows x64, macOS Universal arm64+x86_64, Linux x64 compatible con Wayland/Hyprland)."
+          fi

@@ -55,18 +55,25 @@
       </section>
 
       <section class="docs-card" id="doc-inicio">
-        <h2>1. Instalación y Activación (Standalone o CinemaCord)</h2>
+        <h2>1. Instalación y Activación (Windows, macOS y Linux)</h2>
         <p>
           ScreenShare Enhanced es un add-on <strong>opt-in</strong> (<code>defaultEnabled: false</code>): mientras no lo actives en <em>Ajustes → Plugins</em> y pulses el botón dorado de compartir, no arranca el daemon Rust ni abre ningún socket.
         </p>
-        <h3>Ruta de instalación en Windows</h3>
+        <h3>Rutas de instalación por sistema</h3>
         <ul>
-          <li>Bundle desplegado: <code>%LOCALAPPDATA%\ScreenShareEnhanced\addon-dist\</code></li>
-          <li>Contenido: <code>addon-native.cjs</code>, <code>addon-renderer.js</code>, <code>addon-renderer.css</code>, <code>chain-loader.js</code>, <code>manifest.json</code> y <code>bin\screenshare-daemon.exe</code>.</li>
-          <li>Si <strong>CinemaCord</strong> o <strong>DiscordP2P</strong> ya instalaron <code>cloudflared.exe</code>, el daemon lo reutiliza automáticamente.</li>
+          <li><strong>Windows 10/11 (x64):</strong> <code>%LOCALAPPDATA%\ScreenShareEnhanced\addon-dist\</code> (incluye motor GPU zero-copy <code>WGC + D3D11 + NVENC/AMF/QSV</code> + <code>str0m</code>).</li>
+          <li><strong>macOS Universal (arm64 + x86_64):</strong> <code>~/Library/Application Support/ScreenShareEnhanced/addon-dist/</code>. Concede permiso en <em>Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla</em>.</li>
+          <li><strong>Linux (x64, Wayland / Hyprland / X11):</strong> <code>~/.local/share/ScreenShareEnhanced/addon-dist/</code>.</li>
+        </ul>
+        <h3>Linux con Wayland / Hyprland</h3>
+        <ul>
+          <li>El daemon detecta monitores, tasas de refresco reales (120/144/165 Hz) y ventanas visibles vía <code>hyprctl</code>.</li>
+          <li>Instala <code>pipewire</code>, <code>wireplumber</code> y <code>xdg-desktop-portal-hyprland</code>.</li>
+          <li>Lanza Discord/Vesktop con <code>--enable-features=WebRTCPipeWireCapturer</code>; si Electron no lista monitores directamente, selecciona <strong>Compartir vía Portal Hyprland (Wayland)</strong> para abrir el selector nativo.</li>
         </ul>
         <h3>Ajustes principales en Discord</h3>
         <ul>
+          <li><strong>Vista previa del host en vivo:</strong> decodificada por hardware vía <code>WebCodecs VideoDecoder</code> desde <code>/api/stream/preview-ws</code> y pausada automáticamente al perder el foco (0% CPU).</li>
           <li><strong>Resolución / FPS / Bitrate:</strong> presets (<em>Automático</em>, <em>Cine</em>, <em>Gameplay</em>, <em>Texto</em>) con cambio en caliente desde el engranaje del PiP. Los 120 FPS solo se desbloquean si tu monitor los soporta; también incluye 80 FPS.</li>
           <li><strong>Rich Presence:</strong> publica el estado de emisión con botón directo a la llamada (sin incluir nunca el <code>token=</code> secreto de la sala).</li>
         </ul>

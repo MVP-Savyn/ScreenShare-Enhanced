@@ -1,4 +1,52 @@
 (() => {
+  // 0. OS auto-detection for primary download button + cascade
+  const BASE_DL = 'https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/';
+  const OS_DOWNLOADS = {
+    windows: {
+      label: 'Descargar para Windows (x64)',
+      short: 'Windows (x64)',
+      url: BASE_DL + 'ScreenShareEnhanced-win-x64.zip'
+    },
+    macos: {
+      label: 'Descargar para macOS (Universal)',
+      short: 'macOS (Universal)',
+      url: BASE_DL + 'ScreenShareEnhanced-macos-universal.zip'
+    },
+    linux: {
+      label: 'Descargar para Linux (x64)',
+      short: 'Linux (Wayland / Hyprland)',
+      url: BASE_DL + 'ScreenShareEnhanced-linux-x64.tar.gz'
+    }
+  };
+  function detectVisitorOs() {
+    const plat = (
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      navigator.userAgent ||
+      ''
+    ).toLowerCase();
+    if (plat.includes('mac') || plat.includes('darwin')) return 'macos';
+    if (plat.includes('linux') || plat.includes('x11') || plat.includes('wayland') || plat.includes('arch') || plat.includes('ubuntu')) return 'linux';
+    return 'windows';
+  }
+  const mainDlBtn = document.getElementById('mainOsDownloadBtn');
+  const mainDlLbl = document.getElementById('mainOsDownloadLabel');
+  const subDl1 = document.getElementById('subOsDownload1');
+  const subLbl1 = document.getElementById('subOsDownloadLabel1');
+  const subDl2 = document.getElementById('subOsDownload2');
+  const subLbl2 = document.getElementById('subOsDownloadLabel2');
+  if (mainDlBtn && mainDlLbl && subDl1 && subLbl1 && subDl2 && subLbl2) {
+    const detected = detectVisitorOs();
+    const order = [detected, ...['windows', 'macos', 'linux'].filter(k => k !== detected)];
+    const [p, s1, s2] = order.map(k => OS_DOWNLOADS[k]);
+    mainDlBtn.href = p.url;
+    mainDlLbl.textContent = p.label;
+    subDl1.href = s1.url;
+    subLbl1.textContent = s1.short;
+    subDl2.href = s2.url;
+    subLbl2.textContent = s2.short;
+  }
+
   // 1. Theme selector
   const themeBtns = document.querySelectorAll('.circle-btn[data-theme]');
   const savedTheme = localStorage.getItem('sse-site-theme');

@@ -1,5 +1,5 @@
 import { ConnectSrc, CspPolicies, ImageAndMediaSrc } from "@main/csp";
-import { app, BrowserWindow, desktopCapturer, shell, type IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, desktopCapturer, shell, systemPreferences, type IpcMainInvokeEvent } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,14 +23,34 @@ let pipWindow: BrowserWindow | null = null;
 
 function resolveDaemonBinary(): string | null {
     const exe = process.platform === "win32" ? "screenshare-daemon.exe" : "screenshare-daemon";
-    const localAppData = process.env.LOCALAPPDATA || path.join(app.getPath("home"), "AppData", "Local");
-    const candidates = [
-        path.join(__dirname, "bin", exe),
-        path.join(localAppData, "ScreenShareEnhanced", "bin", exe),
-        path.join(localAppData, "CinemaCord", "bin", exe),
+    const home = app.getPath("home");
+    const candidates: string[] = [path.join(__dirname, "bin", exe)];
+    if (process.platform === "win32") {
+        const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+        candidates.push(
+            path.join(localAppData, "ScreenShareEnhanced", "addon-dist", "bin", exe),
+            path.join(localAppData, "ScreenShareEnhanced", "bin", exe),
+            path.join(localAppData, "CinemaCord", "bin", exe)
+        );
+    } else if (process.platform === "darwin") {
+        const appSupport = path.join(home, "Library", "Application Support");
+        candidates.push(
+            path.join(appSupport, "ScreenShareEnhanced", "addon-dist", "bin", exe),
+            path.join(appSupport, "ScreenShareEnhanced", "bin", exe),
+            path.join(appSupport, "CinemaCord", "bin", exe)
+        );
+    } else {
+        const xdgData = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
+        candidates.push(
+            path.join(xdgData, "ScreenShareEnhanced", "addon-dist", "bin", exe),
+            path.join(xdgData, "ScreenShareEnhanced", "bin", exe),
+            path.join(xdgData, "CinemaCord", "bin", exe)
+        );
+    }
+    candidates.push(
         path.resolve(__dirname, "..", "daemon", "target", "release", exe),
         path.resolve(__dirname, "..", "daemon", "target", "debug", exe)
-    ];
+    );
     for (const c of candidates) {
         try {
             if (fs.existsSync(c)) return c;
@@ -211,6 +231,22 @@ export async function listCaptureSources(_ev: IpcMainInvokeEvent): Promise<{
     processLoopbackSupported: boolean;
 }> {
     const info = await ensureDaemon();
+    // macOS: nudge user if Screen Recording permission is not yet granted
+    if (process.platform === "darwin" && typeof systemPreferences?.getMediaAccessStatus === "function") {
+        try {
+            const st = systemPreferences.getMediaAccessStatus("screen");
+            if (st === "denied") {
+                console.warn("[ScreenShareEnhanced] Permiso de Grabación de Pantalla denegado en macOS.");
+            }
+        } catch {}
+    }
+
+    const isLinuxWayland = process.platform === "linux" && Boolean(
+        process.env.WAYLAND_DISPLAY ||
+        process.env.HYPRLAND_INSTANCE_SIGNATURE ||
+        String(process.env.XDG_SESSION_TYPE || "").toLowerCase() === "wayland"
+    );
+
     const [caps, nativeResp, electronSources] = await Promise.all([
         daemonFetch<SystemCapabilities>(info, "GET", "/api/capabilities"),
         daemonFetch<{ sources: NativeCaptureSource[] }>(info, "GET", "/api/sources").catch(() => ({ sources: [] })),
@@ -286,12 +322,34 @@ export async function listCaptureSources(_ev: IpcMainInvokeEvent): Promise<{
                 if (ns.refreshHz) item.refreshHz = ns.refreshHz;
                 const parsedHmon = Number(String(ns.id || "").match(/^screen:(\d+)/)?.[1] || 0);
                 if (ns.hwnd) item.hwnd = ns.hwnd;
-                else if (parsedHmon > 0) item.hwnd = parsedHmon;
+                else if (parsedHmon > 0 && process.platform === "win32") item.hwnd = parsedHmon;
                 if (ns.width) item.width = ns.width;
                 if (ns.height) item.height = ns.height;
                 if (ns.isPrimary) item.isPrimary = true;
             }
         }
+    }
+
+    // On Linux Wayland / Hyprland, if Chromium desktopCapturer returned 0 screens, expose the native
+    // xdg-desktop-portal chooser entry (invokes getDisplayMedia) + any real Hyprland clients for metadata!
+    if (isLinuxWayland && !merged.some(s => s.kind === "screen")) {
+        const isHypr = Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+        const maxHz = nativeScreens.reduce((m, s) => Math.max(m, s.refreshHz || 0), 60);
+        merged.unshift({
+            id: "wayland-portal",
+            electronSourceId: "wayland-portal",
+            kind: "screen",
+            title: isHypr ? "Compartir vía Portal Hyprland (Wayland)" : "Compartir vía Portal Wayland (PipeWire)",
+            pid: 0,
+            width: nativeScreens[0]?.width || 1920,
+            height: nativeScreens[0]?.height || 1080,
+            x: 0,
+            y: 0,
+            isPrimary: true,
+            hwnd: 0,
+            processName: isHypr ? "hyprland" : "wayland",
+            refreshHz: maxHz
+        });
     }
 
     // Screens first, then windows (prioritize ones with real thumbnails and native PID)

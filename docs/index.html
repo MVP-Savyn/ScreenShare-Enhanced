@@ -97,7 +97,7 @@
           </svg>
         </div>
         <span class="brand-wordmark">ScreenShare Enhanced</span>
-        <span class="brand-badge">v1.0.0 · P2P GPU NATIVO · CERO APIS DE DISCORD</span>
+        <span class="brand-badge">v1.1.0 · WIN / MACOS / LINUX · CERO APIS DE DISCORD</span>
       </div>
 
       <h1>
@@ -113,10 +113,18 @@
       </p>
 
       <div class="hero-cta-row">
-        <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest" class="main-cta-btn">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-          <span>Descargar v1.0.0 (Win x64)</span>
-        </a>
+        <div class="cascade-cta" id="osDownloadCascade">
+          <a id="mainOsDownloadBtn" href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-win-x64.zip" class="main-cta-btn">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span id="mainOsDownloadLabel">Descargar para Windows (x64)</span>
+          </a>
+          <a id="subOsDownload1" href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-macos-universal.zip" class="cascade-sub cascade-sub-1">
+            <span id="subOsDownloadLabel1">macOS (Universal)</span>
+          </a>
+          <a id="subOsDownload2" href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-linux-x64.tar.gz" class="cascade-sub cascade-sub-2">
+            <span id="subOsDownloadLabel2">Linux (Wayland / Hyprland)</span>
+          </a>
+        </div>
 
         <a href="#sec-swarm" class="secondary-cta-btn">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7 6.3 15.8M13.5 7l4.2 8.8M7.5 18h9"/></svg>
@@ -368,8 +376,8 @@
     <!-- INSTALACIÓN -->
     <section id="sec-install">
       <div class="section-header-block">
-        <div class="section-badge-tag">INSTALACIÓN RÁPIDA</div>
-        <h2>Empieza en <span class="highlight">Windows 10 / 11</span></h2>
+        <div class="section-badge-tag">WINDOWS · MACOS · LINUX</div>
+        <h2>Empieza en <span class="highlight">cualquier sistema</span></h2>
         <div class="section-title-line"></div>
       </div>
 
@@ -377,9 +385,9 @@
         <div class="step-card">
           <span class="step-num">1</span>
           <div class="step-body">
-            <h4>Descarga el paquete precompilado v1.0.0</h4>
+            <h4>Windows 10 / 11 (x64 — GPU Zero-Copy NVENC/AMF/QSV)</h4>
             <p>
-              Descarga <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest" style="color:var(--accent-light);font-weight:700;">ScreenShareEnhanced-v1.0.0-win-x64.zip</a> desde GitHub Releases y extráelo en:
+              Descarga <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-win-x64.zip" style="color:var(--accent-light);font-weight:700;">ScreenShareEnhanced-win-x64.zip</a> y extráelo en:
             </p>
             <div class="copy-row">
               <code>%LOCALAPPDATA%\ScreenShareEnhanced\addon-dist</code>
@@ -391,20 +399,27 @@
         <div class="step-card">
           <span class="step-num">2</span>
           <div class="step-body">
-            <h4>Encadena con Vencord / Equicord / CinemaCord</h4>
+            <h4>macOS Universal (Apple Silicon &amp; Intel)</h4>
             <p>
-              Carga <code>chain-loader.js</code> (se integra de forma no destructiva junto a Vencord, Equicord o CinemaCord) y activa <strong>ScreenShareEnhanced</strong> en <em>Ajustes → Plugins</em>.
+              Descarga <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-macos-universal.zip" style="color:var(--accent-light);font-weight:700;">ScreenShareEnhanced-macos-universal.zip</a> o instala en 1 línea (concede permiso de <em>Grabación de pantalla</em> en Ajustes del Sistema):
             </p>
+            <div class="copy-row">
+              <code>curl -fsSL https://mvp-savyn.github.io/ScreenShare-Enhanced/install.sh | bash</code>
+              <button type="button" class="copy-code-btn" data-copy="curl -fsSL https://mvp-savyn.github.io/ScreenShare-Enhanced/install.sh | bash">Copiar</button>
+            </div>
           </div>
         </div>
 
         <div class="step-card">
           <span class="step-num">3</span>
           <div class="step-body">
-            <h4>Compilar desde código fuente (opcional)</h4>
+            <h4>Linux (x64 — Wayland / Hyprland / X11)</h4>
+            <p>
+              Descarga <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-linux-x64.tar.gz" style="color:var(--accent-light);font-weight:700;">tar.gz</a> · <a href="https://github.com/MVP-Savyn/ScreenShare-Enhanced/releases/latest/download/ScreenShareEnhanced-linux-x64.zip" style="color:var(--accent-light);font-weight:700;">zip</a> o ejecuta el instalador automático. En <strong>Hyprland</strong> instala <code>xdg-desktop-portal-hyprland</code> + <code>pipewire</code> y lanza Discord con <code>--enable-features=WebRTCPipeWireCapturer</code>.
+            </p>
             <div class="copy-row">
-              <code>git clone https://github.com/MVP-Savyn/ScreenShare-Enhanced.git &amp;&amp; npm install &amp;&amp; npm run build:all</code>
-              <button type="button" class="copy-code-btn" data-copy="git clone https://github.com/MVP-Savyn/ScreenShare-Enhanced.git && npm install && npm run build:all">Copiar</button>
+              <code>curl -fsSL https://mvp-savyn.github.io/ScreenShare-Enhanced/install.sh | bash</code>
+              <button type="button" class="copy-code-btn" data-copy="curl -fsSL https://mvp-savyn.github.io/ScreenShare-Enhanced/install.sh | bash">Copiar</button>
             </div>
           </div>
         </div>

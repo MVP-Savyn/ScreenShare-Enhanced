@@ -109,6 +109,7 @@ interface ActiveShareState {
     isDmCall: boolean;
     stream: MediaStream | null;
     nativeGpuMode: boolean;
+    daemonInfo?: { controlPort: number; token: string } | null;
     nativeStatsTimer: number | null;
     previewThumbUrl?: string;
     source: NativeCaptureSource | null;
@@ -145,6 +146,7 @@ let activeMenuCleanup: (() => void) | null = null;
 let pickerModalRoot: HTMLElement | null = null;
 let pickerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let focusCleanup: (() => void) | null = null;
+let nativePreviewCleanup: (() => void) | null = null;
 let domObserver: MutationObserver | null = null;
 let domSyncTimer: number | null = null;
 
@@ -552,6 +554,17 @@ async function acquireCaptureStream(
     }
     if (!source) {
         throw new Error("Selecciona una fuente para transmitir.");
+    }
+    // Linux Wayland / Hyprland portal capture uses getDisplayMedia (triggers xdg-desktop-portal chooser)
+    if (source.id === "wayland-portal" && typeof navigator.mediaDevices?.getDisplayMedia === "function") {
+        return navigator.mediaDevices.getDisplayMedia({
+            audio: false,
+            video: {
+                width: { ideal: profile.width, max: profile.width },
+                height: { ideal: profile.height, max: profile.height },
+                frameRate: { ideal: profile.fps, max: profile.fps }
+            }
+        });
     }
     // Never pass brittle minFrameRate on desktopCapturer — it throws OverconstrainedError on 60 Hz or fullscreen transitions!
     const videoConstraints: any = {
@@ -1017,6 +1030,8 @@ function mountOverlay() {
 
     let mediaEl: HTMLElement;
     let videoRef: HTMLVideoElement | null = null;
+    let startLivePreview: (() => void) | null = null;
+    let stopLivePreview: (() => void) | null = null;
     if (activeShare.stream) {
         const video = document.createElement("video");
         video.className = "sse-pip-video";
@@ -1028,8 +1043,117 @@ function mountOverlay() {
         overlayVideoEl = video;
         videoRef = video;
         mediaEl = video;
+    } else if (activeShare.nativeGpuMode && activeShare.daemonInfo && "VideoDecoder" in window) {
+        // Live zero-encode hardware-decoded WebCodecs preview straight from localhost daemon!
+        // Reuses NVENC H.264 bytes already produced and auto-closes whenever Discord loses focus (0% CPU).
+        const wrap = document.createElement("div");
+        wrap.className = "sse-pip-video";
+        wrap.style.position = "relative";
+        const poster = document.createElement("img");
+        poster.className = "sse-pip-video";
+        poster.style.objectFit = "cover";
+        poster.alt = activeShare.sourceTitle;
+        if (activeShare.previewThumbUrl) poster.src = activeShare.previewThumbUrl;
+        const canvas = document.createElement("canvas");
+        canvas.className = "sse-pip-video";
+        canvas.style.position = "absolute";
+        canvas.style.inset = "0";
+        canvas.style.objectFit = "contain";
+        canvas.style.background = "#000";
+        canvas.style.display = "none";
+        const ctx = canvas.getContext("2d");
+        wrap.append(poster, canvas);
+        overlayVideoEl = null;
+        mediaEl = wrap;
+
+        const dInfo = activeShare.daemonInfo;
+        let previewWs: WebSocket | null = null;
+        let previewDec: any = null;
+        let firstFrame = false;
+
+        const findSps = (u8: Uint8Array): string => {
+            for (let i = 0; i + 7 < u8.length; i++) {
+                let sc = 0;
+                if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) sc = 3;
+                else if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 0 && u8[i + 3] === 1) sc = 4;
+                if (sc > 0 && (u8[i + sc] & 0x1F) === 7 && i + sc + 3 < u8.length) {
+                    const hx = (b: number) => b.toString(16).padStart(2, "0");
+                    return `avc1.${hx(u8[i + sc + 1])}${hx(u8[i + sc + 2])}${hx(u8[i + sc + 3])}`;
+                }
+            }
+            return "avc1.4d0032";
+        };
+
+        stopLivePreview = () => {
+            if (previewWs) {
+                try { previewWs.close(); } catch {}
+                previewWs = null;
+            }
+            if (previewDec) {
+                try { if (previewDec.state !== "closed") previewDec.close(); } catch {}
+                previewDec = null;
+            }
+        };
+
+        startLivePreview = () => {
+            if (previewWs || !root.isConnected) return;
+            const url = `ws://127.0.0.1:${dInfo.controlPort}/api/stream/preview-ws?token=${encodeURIComponent(dInfo.token)}`;
+            const ws = new WebSocket(url);
+            ws.binaryType = "arraybuffer";
+            previewWs = ws;
+            ws.onmessage = ev => {
+                if (!(ev.data instanceof ArrayBuffer) || previewWs !== ws) return;
+                const u8 = new Uint8Array(ev.data);
+                if (u8.byteLength < 10) return;
+                const isKey = (u8[0] & 1) === 1;
+                const ptsUs = Number(new DataView(ev.data).getBigUint64(1, true));
+                const payload = u8.subarray(9);
+                if (!previewDec || previewDec.state === "closed") {
+                    if (!isKey) return;
+                    const codec = findSps(payload);
+                    const WD = (window as any).VideoDecoder;
+                    previewDec = new WD({
+                        output: (frame: any) => {
+                            const fw = frame.displayWidth || frame.codedWidth || 0;
+                            const fh = frame.displayHeight || frame.codedHeight || 0;
+                            if (fw > 0 && fh > 0 && (canvas.width !== fw || canvas.height !== fh)) {
+                                canvas.width = fw;
+                                canvas.height = fh;
+                            }
+                            if (ctx && fw > 0 && fh > 0) {
+                                ctx.drawImage(frame, 0, 0, fw, fh);
+                            }
+                            frame.close();
+                            if (!firstFrame) {
+                                firstFrame = true;
+                                canvas.style.display = "block";
+                                poster.style.display = "none";
+                            }
+                        },
+                        error: () => {
+                            try { if (previewDec && previewDec.state !== "closed") previewDec.close(); } catch {}
+                            previewDec = null;
+                        }
+                    });
+                    try {
+                        previewDec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+                    } catch {
+                        try { previewDec.configure({ codec, optimizeForLatency: true }); } catch {
+                            stopLivePreview?.();
+                            return;
+                        }
+                    }
+                }
+                try {
+                    const Chunk = (window as any).EncodedVideoChunk;
+                    previewDec.decode(new Chunk({ type: isKey ? "key" : "delta", timestamp: ptsUs, data: payload }));
+                } catch {}
+            };
+            ws.onclose = () => { if (previewWs === ws) previewWs = null; };
+            ws.onerror = () => { if (previewWs === ws) { try { ws.close(); } catch {} previewWs = null; } };
+        };
+        nativePreviewCleanup = stopLivePreview;
     } else {
-        // Zero-copy native GPU mode: lightweight static preview keeps Discord.exe at ~0% CPU!
         const preview = document.createElement("img");
         preview.className = "sse-pip-video";
         preview.style.objectFit = "cover";
@@ -1198,6 +1322,10 @@ function mountOverlay() {
                 videoRef.pause();
             }
         }
+        if (startLivePreview && stopLivePreview) {
+            if (focused) startLivePreview();
+            else stopLivePreview();
+        }
     };
     window.addEventListener("focus", syncFocusState);
     window.addEventListener("blur", syncFocusState);
@@ -1211,11 +1339,16 @@ function mountOverlay() {
     root.append(mediaWrap, topCenter, topBar, bottomBar);
     document.body.appendChild(root);
     overlayRoot = root;
+    syncFocusState();
     updateOverlayStats();
 }
 
 function unmountOverlay() {
     closeActiveMenu();
+    if (nativePreviewCleanup) {
+        nativePreviewCleanup();
+        nativePreviewCleanup = null;
+    }
     if (focusCleanup) {
         focusCleanup();
         focusCleanup = null;
@@ -1397,6 +1530,7 @@ async function startShareFlow(
         pendingState.starting = false;
         pendingState.startedAtMs = Date.now();
         pendingState.nativeGpuMode = true;
+        pendingState.daemonInfo = { controlPort: daemon.controlPort, token: daemon.token };
         pendingState.room = room;
         pendingState.audioMode = "GPU Zero-Copy";
         pendingState.status = "En vivo • NVENC GPU";
@@ -1439,6 +1573,7 @@ async function startShareFlow(
             } catch {}
         }, 1000);
 
+        mountOverlay();
         overlayRoot?.classList.remove("loading");
         updateOverlayStats();
         syncVoiceCallButtonLiveState();
