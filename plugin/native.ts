@@ -550,21 +550,24 @@ export async function allowInFirewall(_ev: IpcMainInvokeEvent): Promise<{
         `netsh advfirewall firewall add rule name="${ruleName} (TCP)" dir=in action=allow program="${bin}" protocol=TCP enable=yes profile=any`
     ].join("; ");
 
+    // Use UTF-16LE Base64 -EncodedCommand so paths with spaces/quotes never break Start-Process quoting.
+    const encodedCmd = Buffer.from(innerCmd, "utf16le").toString("base64");
+
     try {
         await execFileAsync(
             "powershell.exe",
             [
                 "-NoProfile",
                 "-Command",
-                `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',${JSON.stringify(innerCmd)}`
+                `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encodedCmd}'`
             ],
-            { windowsHide: true, timeout: 45_000 }
+            { windowsHide: true, timeout: 60_000 }
         );
     } catch {
         return {
             ok: false,
             allowed: false,
-            message: "Se canceló la solicitud de permisos de administrador (UAC)."
+            message: "Se canceló la solicitud de permisos de administrador (UAC) o agotó el tiempo de espera."
         };
     }
 

@@ -31,7 +31,7 @@ export const settings = definePluginSettings({
     postInviteToChat: {
         type: OptionType.BOOLEAN,
         description: "Enviar automáticamente el enlace de visualización P2P en el canal actual al iniciar",
-        default: false
+        default: true
     },
     enableRichPresence: {
         type: OptionType.BOOLEAN,

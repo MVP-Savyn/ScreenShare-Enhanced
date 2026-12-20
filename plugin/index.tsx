@@ -67,16 +67,36 @@ let firewallStatus: { supported: boolean; allowed: boolean } = { supported: fals
 
 async function requestFirewallAllow(onUpdated?: () => void): Promise<void> {
     const native = getNative();
-    if (!native?.allowInFirewall) return;
+    if (!native?.allowInFirewall) {
+        onUpdated?.();
+        return;
+    }
     try {
         const res = await native.allowInFirewall();
         if (res?.allowed) {
             firewallStatus = { supported: true, allowed: true };
         }
         showToast(res?.message || (res?.ok ? "Permisos de Firewall activados." : "No se pudieron aplicar los permisos."));
-        onUpdated?.();
     } catch (err: any) {
         showToast(`Error pidiendo permisos de Firewall: ${err?.message || "desconocido"}`);
+    } finally {
+        onUpdated?.();
+    }
+}
+
+function isLocalOnlyUrl(url: string): boolean {
+    try {
+        const host = new URL(url).hostname.toLowerCase();
+        return (
+            host === "localhost" ||
+            host === "127.0.0.1" ||
+            host === "::1" ||
+            host.startsWith("10.") ||
+            host.startsWith("192.168.") ||
+            /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+        );
+    } catch {
+        return false;
     }
 }
 
@@ -1606,6 +1626,9 @@ async function startShareFlow(
                 ? `Ver pantalla de ${hostName}`
                 : `Ver ${shareTitle}`;
             await postFormattedInvite(channelId, linkLabel, room.watchUrl);
+            if (isLocalOnlyUrl(room.watchUrl)) {
+                showToast("Aviso: el túnel público no arrancó; el enlace enviado es solo local/LAN.");
+            }
         } else {
             copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
         }
@@ -1710,6 +1733,9 @@ async function startShareFlow(
             ? `Ver pantalla de ${hostName}`
             : `Ver ${shareTitle}`;
         await postFormattedInvite(channelId, linkLabel, room.watchUrl);
+        if (isLocalOnlyUrl(room.watchUrl)) {
+            showToast("Aviso: el túnel público no arrancó; el enlace enviado es solo local/LAN.");
+        }
     } else {
         copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
     }
