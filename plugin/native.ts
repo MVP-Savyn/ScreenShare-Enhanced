@@ -10,10 +10,10 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import type { AudioStatus, AudioTarget, DaemonSessionInfo, NativeCaptureSource, RoomInfo, SystemCapabilities } from "./types.ts";
 
-// Extend CSP additively so local daemon WS/HTTP and Cloudflare Quick Tunnel signaling work cleanly
-CspPolicies["http://127.0.0.1:*"] = ConnectSrc;
+// Extend CSP additively so local daemon WS/HTTP and Cloudflare Quick Tunnel signaling & in-call iframes work cleanly
+CspPolicies["http://127.0.0.1:*"] = [...ConnectSrc, "frame-src"];
 CspPolicies["ws://127.0.0.1:*"] = ConnectSrc;
-CspPolicies["https://*.trycloudflare.com"] = [...ConnectSrc, ...ImageAndMediaSrc];
+CspPolicies["https://*.trycloudflare.com"] = [...ConnectSrc, ...ImageAndMediaSrc, "frame-src"];
 CspPolicies["wss://*.trycloudflare.com"] = ConnectSrc;
 
 interface DaemonHandle {

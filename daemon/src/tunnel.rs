@@ -19,6 +19,25 @@ use tracing::{info, warn};
 static QUICK_TUNNEL_URL_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)https://[a-z0-9-]+\.trycloudflare\.com\b").unwrap());
 
+fn is_valid_quick_tunnel_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(sub) = rest.strip_suffix(".trycloudflare.com") else {
+        return false;
+    };
+    if sub.is_empty() || !sub.contains('-') {
+        // Real quick tunnels are always multi-word hyphenated subdomains (e.g. foo-bar-baz-qux.trycloudflare.com).
+        // This cleanly rejects reserved hosts like api.trycloudflare.com, www.trycloudflare.com, etc.
+        return false;
+    }
+    !matches!(
+        sub,
+        "api" | "www" | "update" | "argotunnel" | "tunnel" | "status" | "docs" | "developers" | "dash" | "try" | "cftunnel" | "cloudflared"
+    )
+}
+
 /// Verifies a new trycloudflare quick tunnel via Cloudflare DNS-over-HTTPS first
 /// (so we never poison the Windows/browser OS DNS cache with a premature NXDOMAIN),
 /// then checks `/health` once the A record exists.
@@ -363,10 +382,15 @@ impl TunnelManager {
                                 }
                             }
                         }
-                        if let Some(m) = QUICK_TUNNEL_URL_RE.find(&line) {
+                        for m in QUICK_TUNNEL_URL_RE.find_iter(&line) {
+                            let candidate = m.as_str();
+                            if !is_valid_quick_tunnel_url(candidate) {
+                                warn!("[cloudflared] Ignoring reserved/non-tunnel URL: {}", candidate);
+                                continue;
+                            }
                             if let Ok(mut guard) = tx_clone.lock() {
                                 if let Some(tx) = guard.take() {
-                                    let _ = tx.send(m.as_str().to_string());
+                                    let _ = tx.send(candidate.to_string());
                                 }
                             }
                         }
@@ -442,5 +466,31 @@ impl TunnelManager {
             *g += 1;
         }
         self.stop_inner().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_api_and_reserved_trycloudflare_subdomains() {
+        assert!(!is_valid_quick_tunnel_url("https://api.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://API.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://www.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://try.trycloudflare.com"));
+        assert!(!is_valid_quick_tunnel_url("https://tunnel.trycloudflare.com"));
+        assert!(is_valid_quick_tunnel_url("https://demand-gcc-happens-sat.trycloudflare.com"));
+        assert!(is_valid_quick_tunnel_url("https://a-b-c.trycloudflare.com"));
+    }
+
+    #[test]
+    fn extracts_real_tunnel_url_even_after_api_url_on_same_line() {
+        let line = "err posting to https://api.trycloudflare.com/tunnel; assigned https://happy-gold-stream-test.trycloudflare.com";
+        let found = QUICK_TUNNEL_URL_RE
+            .find_iter(line)
+            .map(|m| m.as_str())
+            .find(|u| is_valid_quick_tunnel_url(u));
+        assert_eq!(found, Some("https://happy-gold-stream-test.trycloudflare.com"));
     }
 }

@@ -2188,13 +2188,54 @@ function buildPreviewUrlFromWatch(watchUrl: string): string | null {
     }
 }
 
-function openStreamUrl(watchUrl: string, requiredChannelId?: string | null) {
-    // Host testing their own active stream can always open it
-    if (activeShare?.room?.watchUrl && activeShare.room.watchUrl === watchUrl) {
-        try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
+let inCallViewerRoot: HTMLElement | null = null;
+let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
+
+function isBadTunnelHost(url: string): boolean {
+    try {
+        const host = new URL(url).hostname.toLowerCase();
+        return host === "api.trycloudflare.com" || host === "www.trycloudflare.com" || host === "try.trycloudflare.com";
+    } catch {
+        return false;
+    }
+}
+
+function closeInCallViewer() {
+    if (inCallViewerKeyHandler) {
+        window.removeEventListener("keydown", inCallViewerKeyHandler, true);
+        inCallViewerKeyHandler = null;
+    }
+    if (inCallViewerRoot) {
+        const iframe = inCallViewerRoot.querySelector("iframe");
+        if (iframe) iframe.src = "about:blank";
+        inCallViewerRoot.remove();
+        inCallViewerRoot = null;
+    }
+}
+
+function buildEmbedWatchUrl(rawUrl: string): string {
+    try {
+        const u = new URL(rawUrl);
+        if (!u.searchParams.has("name")) {
+            const me = UserStore.getCurrentUser();
+            const myName = me?.globalName || me?.username || "";
+            if (myName) u.searchParams.set("name", myName);
+        }
+        return u.toString();
+    } catch {
+        return rawUrl;
+    }
+}
+
+function openInCallViewer(watchUrl: string, hostName?: string, requiredChannelId?: string | null) {
+    if (isBadTunnelHost(watchUrl)) {
+        showToast("Enlace inválido (api.trycloudflare.com). Dile al host que actualice ScreenShare Enhanced y reinicie la transmisión.");
         return;
     }
-    if (requiredChannelId) {
+
+    // Enforce same-call gate for viewers (host testing their own active stream can always open it)
+    const isOwnStream = Boolean(activeShare?.room?.watchUrl && activeShare.room.watchUrl === watchUrl);
+    if (!isOwnStream && requiredChannelId) {
         try {
             const SelectedChannelStore = getCommonStore("SelectedChannelStore");
             const ChannelStore = getCommonStore("ChannelStore");
@@ -2212,9 +2253,99 @@ function openStreamUrl(watchUrl: string, requiredChannelId?: string | null) {
             }
         } catch {}
     }
-    try {
-        window.open(watchUrl, "_blank", "noopener,noreferrer");
-    } catch {}
+
+    closeInCallViewer();
+
+    const callEl = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'))
+        .find(el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 200 && r.height >= 140;
+        });
+
+    const viewer = document.createElement("div");
+    viewer.className = callEl ? "sse-incall-viewer" : "sse-incall-viewer floating";
+
+    const header = document.createElement("div");
+    header.className = "sse-incall-header";
+    header.ondblclick = () => closeInCallViewer();
+
+    const title = document.createElement("div");
+    title.className = "sse-incall-title";
+    const labelText = hostName ? `Directo de ${hostName}` : "Transmisión en directo";
+    title.innerHTML = `<span class="sse-tile-live-dot"></span><span></span>`;
+    const spanEl = title.querySelector("span:last-child");
+    if (spanEl) spanEl.textContent = labelText;
+
+    const actions = document.createElement("div");
+    actions.className = "sse-incall-actions";
+
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.className = "sse-incall-btn";
+    backBtn.textContent = "← Llamada";
+    backBtn.onclick = () => closeInCallViewer();
+
+    const popoutBtn = document.createElement("button");
+    popoutBtn.type = "button";
+    popoutBtn.className = "sse-incall-btn";
+    popoutBtn.title = "Abrir en navegador externo";
+    popoutBtn.textContent = "↗ Navegador";
+    popoutBtn.onclick = () => {
+        const native = getNative();
+        if (native?.openExternalUrl) void native.openExternalUrl(watchUrl);
+        else {
+            try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
+        }
+    };
+
+    const fsBtn = document.createElement("button");
+    fsBtn.type = "button";
+    fsBtn.className = "sse-incall-btn";
+    fsBtn.title = "Pantalla completa";
+    fsBtn.textContent = "⛶";
+    fsBtn.onclick = () => {
+        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+        else void viewer.requestFullscreen?.().catch(() => {});
+    };
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "sse-incall-btn close";
+    closeBtn.title = "Cerrar visor (Esc)";
+    closeBtn.textContent = "✕";
+    closeBtn.onclick = () => closeInCallViewer();
+
+    actions.append(backBtn, popoutBtn, fsBtn, closeBtn);
+    header.append(title, actions);
+
+    const iframe = document.createElement("iframe");
+    iframe.className = "sse-incall-iframe";
+    iframe.src = buildEmbedWatchUrl(watchUrl);
+    iframe.setAttribute("allow", "autoplay; fullscreen; display-capture; microphone");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+
+    viewer.append(header, iframe);
+
+    if (callEl) {
+        if (window.getComputedStyle(callEl).position === "static") {
+            callEl.style.position = "relative";
+        }
+        callEl.appendChild(viewer);
+    } else {
+        document.body.appendChild(viewer);
+    }
+    inCallViewerRoot = viewer;
+
+    inCallViewerKeyHandler = ev => {
+        if (ev.key === "Escape") {
+            closeInCallViewer();
+        }
+    };
+    window.addEventListener("keydown", inCallViewerKeyHandler, true);
+}
+
+function openStreamUrl(watchUrl: string, requiredChannelId?: string | null, hostName?: string) {
+    openInCallViewer(watchUrl, hostName, requiredChannelId);
 }
 
 function clearChatInviteCards() {
@@ -2527,7 +2658,8 @@ function syncCallTileShareWidgets() {
             joinBtn.onclick = e => {
                 e.preventDefault();
                 e.stopPropagation();
-                window.open(share.watchUrl, "_blank", "noopener,noreferrer");
+                const voiceId = getCommonStore("SelectedChannelStore")?.getVoiceChannelId?.() || null;
+                openInCallViewer(share.watchUrl, share.name, voiceId);
             };
             overlay.appendChild(joinBtn);
         }
@@ -2568,6 +2700,7 @@ export default definePlugin({
             domSyncTimer = null;
         }
         closeEnhancedPickerModal();
+        closeInCallViewer();
         clearCallTileShareWidgets();
         clearChatInviteCards();
         clearRichPresence();
