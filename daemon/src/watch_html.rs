@@ -130,6 +130,8 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
   let lastHostDiag = null;
   let lastRelayDiag = null;
   let lastSnapshotText = "";
+  let lastDiagReportTs = 0;
+  let reportedFirstFrame = false;
   let streamReadySent = false;
   let swarmParentId = null;
   let swarmDepth = 0;
@@ -287,6 +289,24 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
     }
   }
 
+  function sendViewerDiag(diagObj, force) {
+    const now = Date.now();
+    const isStuck = relayMode ? relayFrames === 0 : prevFrames === 0;
+    const minInterval = isStuck ? 3000 : 15000;
+    if (!force && now - lastDiagReportTs < minInterval) return;
+    lastDiagReportTs = now;
+    try {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "viewer-diag", diag: diagObj }));
+      }
+    } catch {}
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "sse-viewer-diag", host: hostLabel, diag: diagObj }, "*");
+      }
+    } catch {}
+  }
+
   function bindCopyDiagBtn() {
     const btn = document.getElementById("sseCopyDiag");
     if (!btn) return;
@@ -411,6 +431,9 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
           iceRem: remCands
         };
         lastSnapshotText = JSON.stringify(diagObj, null, 2);
+        const firstLive = relayFrames > 0 && !reportedFirstFrame;
+        if (firstLive) reportedFirstFrame = true;
+        sendViewerDiag(diagObj, firstLive || relayDecodeErrors > 0);
         hud.innerHTML =
           `<div><span class="muted">Modo:</span> Relay HTTPS (motivo: ${relayReason || "auto"})</div>` +
           `<div><span class="muted">Host GPU:</span> ${h.adapter || "?"} (${h.encoder || "?"} ${h.hardware ? "HW" : "SW"})</div>` +
@@ -460,14 +483,18 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
         });
         const vTracks = remoteStream ? remoteStream.getVideoTracks().length : 0;
         const aTracks = remoteStream ? remoteStream.getAudioTracks().length : 0;
-        lastSnapshotText = JSON.stringify({
+        const p2pDiag = {
           mode: swarmParentId ? `swarm-d${swarmDepth}` : mode,
           connState: pc.connectionState,
           iceState: pc.iceConnectionState,
           iceLoc: locCands,
           iceRem: remCands,
           res, fps, codec, mbps, framesDec, rtt, loss, lastError
-        }, null, 2);
+        };
+        lastSnapshotText = JSON.stringify(p2pDiag, null, 2);
+        const firstP2pLive = framesDec > 0 && !reportedFirstFrame;
+        if (firstP2pLive) reportedFirstFrame = true;
+        sendViewerDiag(p2pDiag, firstP2pLive || pc.iceConnectionState === "failed");
         hud.innerHTML =
           `<div><span class="muted">Estado:</span> ${pc.connectionState} / ICE: ${pc.iceConnectionState}</div>` +
           `<div><span class="muted">Enlace:</span> ${swarmParentId ? `P2P Swarm (nivel ${swarmDepth})` : mode} (V:${vTracks} A:${aTracks})</div>` +

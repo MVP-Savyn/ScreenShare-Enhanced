@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -194,7 +195,25 @@ async function ensureDaemon(): Promise<DaemonSessionInfo> {
             });
         });
 
+        const cpus = os.cpus();
+        const cpuModel = cpus?.[0]?.model || "unknown";
+        const ramGb = (os.totalmem() / (1024 ** 3)).toFixed(1);
+        writeLogLine("HW", `os=${process.platform}/${process.arch} rel=${os.release()} cpu="${cpuModel}" cores=${cpus.length} ram=${ramGb}GB`);
+
         daemonHandle = { child, info: readyInfo };
+        void daemonFetch<any>(readyInfo, "GET", "/api/capabilities")
+            .then(caps => {
+                writeLogLine("HW", `caps=${JSON.stringify({
+                    os: caps?.os,
+                    osBuild: caps?.osBuild,
+                    displays: caps?.displays,
+                    captureChain: caps?.captureChain,
+                    encoderChain: caps?.encoderChain,
+                    cloudflaredInstalled: caps?.cloudflaredInstalled,
+                    gpu: caps?.gpu || caps?.gpuCapabilities || null
+                })}`);
+            })
+            .catch(() => {});
         return readyInfo;
     })();
 

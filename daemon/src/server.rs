@@ -360,6 +360,12 @@ async fn handle_signaling_socket(
                                 room.mark_stream_ready(&peer_id);
                                 continue;
                             }
+                            Some("viewer-diag") => {
+                                let vname = room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
+                                let diag_json = val.get("diag").map(|d| d.to_string()).unwrap_or_else(|| txt.to_string());
+                                tracing::info!("[viewer-diag] {peer_id} ({vname}): {diag_json}");
+                                continue;
+                            }
                             Some("swarm-reattach") => {
                                 if state.media_rtc.is_active().await {
                                     let (direct, new_parent, depth) = room.assign_swarm_slot(&peer_id);

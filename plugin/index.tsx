@@ -1565,6 +1565,7 @@ async function startShareFlow(
     const startedNativeGpu = Boolean(gpuRes?.ok);
     logDiag(
         `stream started: nativeGpu=${startedNativeGpu} kind=${source?.kind || "device"} title="${shareTitle}" ` +
+        `proc="${source?.processName || ""}" pid=${source?.pid || 0} refreshHz=${source?.refreshHz || 0} ` +
         `res=${profile.width}x${profile.height}@${profile.fps} br=${profile.maxBitrateBps} ` +
         `enc=${gpuRes?.stats?.encoder || "none"} hw=${gpuRes?.stats?.hardware ?? "?"} adapter="${gpuRes?.stats?.adapter || "?"}" ` +
         `watchUrl=${String(room?.watchUrl || "").split("?")[0]}`
@@ -1598,11 +1599,21 @@ async function startShareFlow(
             audioMode: "GPU Zero-Copy"
         };
 
+        let statsTick = 0;
         pendingState.nativeStatsTimer = window.setInterval(async () => {
             if (activeShare !== pendingState) return;
             try {
                 const st = await native.getNativeStreamStats();
                 if (st && activeShare === pendingState) {
+                    statsTick++;
+                    if (statsTick % 5 === 1) {
+                        logDiag(
+                            `host-stats enc="${st.encoder || "?"}" hw=${st.hardware} adapter="${st.adapter || "?"}" ` +
+                            `res=${st.width || profile.width}x${st.height || profile.height} fps=${st.encodedFps ?? 0} ` +
+                            `mbps=${st.mbps ?? 0} pkts=${st.packetsSent ?? 0} kf=${st.keyframes ?? 0} viewers=${st.viewers ?? 0} ` +
+                            `err=${st.lastError || "none"}`
+                        );
+                    }
                     pendingState.stats = {
                         codec: "H264",
                         encoder: st.hardware ? `NVENC GPU (${st.encoder || "HW"})` : (st.encoder || "SW"),
@@ -2199,6 +2210,7 @@ function buildPreviewUrlFromWatch(watchUrl: string): string | null {
 let inCallViewerRoot: HTMLElement | null = null;
 let inCallViewerUrl: string | null = null;
 let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
+let viewerDiagMsgHandler: ((ev: MessageEvent) => void) | null = null;
 let liveCheckTimer: number | null = null;
 
 interface LiveCacheEntry {
@@ -2754,6 +2766,14 @@ export default definePlugin({
                 }
             }, 10_000);
         }
+        if (!viewerDiagMsgHandler) {
+            viewerDiagMsgHandler = ev => {
+                if (ev?.data?.type === "sse-viewer-diag" && ev.data.diag) {
+                    logDiag(`viewer-diag host="${ev.data.host || "?"}" ${JSON.stringify(ev.data.diag)}`);
+                }
+            };
+            window.addEventListener("message", viewerDiagMsgHandler);
+        }
         logDiag("Plugin started");
         console.log("[ScreenShareEnhanced] Botón dorado Enhanced activo.");
     },
@@ -2762,6 +2782,10 @@ export default definePlugin({
         if (domObserver) {
             domObserver.disconnect();
             domObserver = null;
+        }
+        if (viewerDiagMsgHandler) {
+            window.removeEventListener("message", viewerDiagMsgHandler);
+            viewerDiagMsgHandler = null;
         }
         if (liveCheckTimer !== null) {
             window.clearInterval(liveCheckTimer);
