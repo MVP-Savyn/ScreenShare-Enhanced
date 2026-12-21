@@ -2209,6 +2209,8 @@ function buildPreviewUrlFromWatch(watchUrl: string): string | null {
 
 let inCallViewerRoot: HTMLElement | null = null;
 let inCallViewerUrl: string | null = null;
+let inCallViewerTile: HTMLElement | null = null;
+let inCallViewerExpanded = false;
 let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let viewerDiagMsgHandler: ((ev: MessageEvent) => void) | null = null;
 let liveCheckTimer: number | null = null;
@@ -2242,7 +2244,8 @@ function checkRoomAlive(watchUrl: string): boolean {
     if (isBadTunnelHost(watchUrl)) return false;
     const now = Date.now();
     const entry = roomLiveCache.get(watchUrl);
-    const ttl = entry?.alive ? 8_000 : 12_000;
+    // Short negative TTL (3s) so newly started streams appear fast on Windows & macOS
+    const ttl = entry?.alive ? 6_000 : 3_000;
     if (entry && (entry.pending || now - entry.checkedAt < ttl)) {
         return entry.alive;
     }
@@ -2252,43 +2255,54 @@ function checkRoomAlive(watchUrl: string): boolean {
 
     void (async () => {
         let alive = false;
-        try {
-            const u = new URL(watchUrl);
-            const room = u.searchParams.get("room") || "";
-            const token = u.searchParams.get("token") || "";
-            if (room && token) {
-                const ctrl = new AbortController();
-                const t = window.setTimeout(() => ctrl.abort(), 3_500);
-                try {
-                    const res = await fetch(
-                        `${u.origin}/api/room-alive?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
-                        { method: "GET", cache: "no-store", signal: ctrl.signal }
-                    );
-                    if (res.ok) {
-                        const json = await res.json().catch(() => null);
-                        alive = json?.alive === true;
-                    } else if (res.status === 404) {
-                        // Compatibility fallback for older v1.1.3 daemons without /api/room-alive
-                        const text = await res.text().catch(() => "");
-                        if (!text.includes('"alive"')) {
-                            const prev = await fetch(
-                                `${u.origin}/preview.jpg?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
-                                { method: "GET", cache: "no-store", signal: ctrl.signal }
-                            );
-                            alive = prev.ok;
+        let status = 0;
+        const native = getNative();
+        if (typeof native?.checkRoomAlive === "function") {
+            try {
+                const res = await native.checkRoomAlive(watchUrl);
+                alive = Boolean(res?.alive);
+                status = Number(res?.status || 0);
+            } catch {}
+        } else {
+            try {
+                const u = new URL(watchUrl);
+                const room = u.searchParams.get("room") || "";
+                const token = u.searchParams.get("token") || "";
+                if (room && token) {
+                    const ctrl = new AbortController();
+                    const t = window.setTimeout(() => ctrl.abort(), 4_500);
+                    try {
+                        const res = await fetch(
+                            `${u.origin}/api/room-alive?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                            { method: "GET", cache: "no-store", signal: ctrl.signal }
+                        );
+                        status = res.status;
+                        if (res.ok) {
+                            const json = await res.json().catch(() => null);
+                            alive = json?.alive === true;
+                        } else if (res.status === 404) {
+                            const text = await res.text().catch(() => "");
+                            if (!text.includes('"alive"')) {
+                                const prev = await fetch(
+                                    `${u.origin}/preview.jpg?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                                    { method: "GET", cache: "no-store", signal: ctrl.signal }
+                                );
+                                status = prev.status;
+                                alive = prev.ok;
+                            }
                         }
+                    } finally {
+                        window.clearTimeout(t);
                     }
-                } finally {
-                    window.clearTimeout(t);
                 }
+            } catch {
+                alive = false;
             }
-        } catch {
-            alive = false;
         }
         const prevAlive = roomLiveCache.get(watchUrl)?.alive;
         roomLiveCache.set(watchUrl, { alive, checkedAt: Date.now(), pending: false });
         if (prevAlive !== alive) {
-            logDiag(`room-alive changed: alive=${alive} url=${watchUrl.split("?")[0]}`);
+            logDiag(`room-alive changed: alive=${alive} status=${status} url=${watchUrl.split("?")[0]}`);
             if (!alive && inCallViewerUrl === watchUrl) {
                 closeInCallViewer();
             }
@@ -2297,6 +2311,31 @@ function checkRoomAlive(watchUrl: string): boolean {
     })();
 
     return next.alive;
+}
+
+function toggleInCallViewerExpand() {
+    if (!inCallViewerRoot) return;
+    const callEl = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'))
+        .find(el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 200 && r.height >= 140;
+        });
+    if (!inCallViewerExpanded && callEl) {
+        inCallViewerExpanded = true;
+        if (window.getComputedStyle(callEl).position === "static") {
+            callEl.style.position = "relative";
+        }
+        inCallViewerRoot.classList.remove("floating");
+        inCallViewerRoot.classList.add("expanded");
+        callEl.appendChild(inCallViewerRoot);
+    } else if (inCallViewerExpanded && inCallViewerTile && document.body.contains(inCallViewerTile)) {
+        inCallViewerExpanded = false;
+        inCallViewerRoot.classList.remove("expanded");
+        inCallViewerTile.appendChild(inCallViewerRoot);
+    } else {
+        inCallViewerExpanded = false;
+        inCallViewerRoot.classList.remove("expanded");
+    }
 }
 
 function closeInCallViewer() {
@@ -2311,6 +2350,8 @@ function closeInCallViewer() {
         inCallViewerRoot = null;
     }
     inCallViewerUrl = null;
+    inCallViewerTile = null;
+    inCallViewerExpanded = false;
 }
 
 function buildEmbedWatchUrl(rawUrl: string): string {
@@ -2381,8 +2422,8 @@ function openInCallViewer(
 
     const viewer = document.createElement("div");
     viewer.className = targetTile ? "sse-incall-viewer" : "sse-incall-viewer floating";
-    viewer.title = "Doble clic o Esc para cerrar";
-    viewer.ondblclick = () => closeInCallViewer();
+    viewer.title = "Clic para maximizar/restaurar • Esc para cerrar";
+    viewer.onclick = () => toggleInCallViewerExpand();
 
     const iframe = document.createElement("iframe");
     iframe.className = "sse-incall-iframe";
@@ -2402,6 +2443,8 @@ function openInCallViewer(
     }
     inCallViewerRoot = viewer;
     inCallViewerUrl = watchUrl;
+    inCallViewerTile = targetTile;
+    inCallViewerExpanded = false;
 
     inCallViewerKeyHandler = ev => {
         if (ev.key === "Escape") {
@@ -2411,7 +2454,26 @@ function openInCallViewer(
     window.addEventListener("keydown", inCallViewerKeyHandler, true);
 }
 
-function openStreamUrl(watchUrl: string, requiredChannelId?: string | null, hostName?: string) {
+function openExternalStreamUrl(watchUrl: string) {
+    if (isBadTunnelHost(watchUrl)) {
+        showToast("Enlace inválido (api.trycloudflare.com). Dile al host que actualice ScreenShare Enhanced y reinicie la transmisión.");
+        return;
+    }
+    const native = getNative();
+    if (typeof native?.openExternalUrl === "function") {
+        void native.openExternalUrl(watchUrl).catch(() => {
+            try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
+        });
+    } else {
+        try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
+    }
+}
+
+function openStreamUrl(watchUrl: string, requiredChannelId?: string | null, hostName?: string, preferExternal = false) {
+    if (preferExternal) {
+        openExternalStreamUrl(watchUrl);
+        return;
+    }
     openInCallViewer(watchUrl, hostName, requiredChannelId);
 }
 
@@ -2443,30 +2505,41 @@ function syncChatInviteCards() {
         if (nativeEmbed) {
             // Discord already unfurled the native golden embed — remove any fallback card to avoid duplicates!
             msgEl.querySelector(".sse-chat-card")?.remove();
-            // Hide the duplicate plain link line above the card when the card itself has the clickable title & image
-            if (contentLine && (contentLine.textContent || "").trim() === (link.textContent || "").trim()) {
-                contentLine.setAttribute("data-sse-dup-link", "1");
+            // Keep top text link VISIBLE & clickable so macOS/browser fallback is always one click away!
+            if (link.getAttribute("data-sse-clickable-link") !== "1") {
+                link.setAttribute("data-sse-clickable-link", "1");
+                link.addEventListener("click", ev => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    openExternalStreamUrl(watchUrl);
+                }, true);
             }
 
-            // Make the native embed preview image clickable straight to the stream (instead of Discord lightbox)!
+            // Make the native embed preview image reliably open the stream in the browser (works on macOS + Windows)!
             const imgTargets = Array.from(nativeEmbed.querySelectorAll<HTMLElement>('a[class*="imageWrapper_"], div[class*="imageWrapper_"], img'));
             for (const target of imgTargets) {
                 if (target.getAttribute("data-sse-clickable-embed") === "1") continue;
                 target.setAttribute("data-sse-clickable-embed", "1");
-                target.title = "Clic para ver la transmisión en directo";
+                target.title = "Clic para abrir la transmisión en el navegador";
                 target.addEventListener("click", ev => {
                     ev.preventDefault();
                     ev.stopPropagation();
                     ev.stopImmediatePropagation?.();
-                    openStreamUrl(watchUrl, msgChannelId);
+                    openExternalStreamUrl(watchUrl);
                 }, true);
             }
             continue;
         }
 
         // Native embed did NOT unfurl (e.g. Discordbot missed fresh trycloudflare DNS) — render matching golden card!
-        if (contentLine && (contentLine.textContent || "").trim() === (link.textContent || "").trim()) {
-            contentLine.setAttribute("data-sse-dup-link", "1");
+        // Keep the top link visible and clickable as well!
+        if (link.getAttribute("data-sse-clickable-link") !== "1") {
+            link.setAttribute("data-sse-clickable-link", "1");
+            link.addEventListener("click", ev => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                openExternalStreamUrl(watchUrl);
+            }, true);
         }
         const existingCard = msgEl.querySelector<HTMLElement>(".sse-chat-card");
         if (existingCard && existingCard.getAttribute("data-sse-watch-url") === watchUrl) {
@@ -2488,12 +2561,12 @@ function syncChatInviteCards() {
         titleEl.onclick = ev => {
             ev.preventDefault();
             ev.stopPropagation();
-            openStreamUrl(watchUrl, msgChannelId);
+            openExternalStreamUrl(watchUrl);
         };
 
         const descEl = document.createElement("div");
         descEl.className = "sse-chat-card-desc";
-        descEl.textContent = "En directo • P2P Directo • Clic en la imagen para entrar";
+        descEl.textContent = "En directo • P2P Directo • Clic en la imagen para abrir";
 
         const previewBtn = document.createElement("a");
         previewBtn.className = "sse-chat-card-preview";
@@ -2503,7 +2576,7 @@ function syncChatInviteCards() {
         previewBtn.onclick = ev => {
             ev.preventDefault();
             ev.stopPropagation();
-            openStreamUrl(watchUrl, msgChannelId);
+            openExternalStreamUrl(watchUrl);
         };
 
         const previewUrl = buildPreviewUrlFromWatch(watchUrl);
@@ -2764,12 +2837,22 @@ export default definePlugin({
                 if (document.querySelector('[class*="callContainer_"]')) {
                     syncCallTileShareWidgets();
                 }
-            }, 10_000);
+            }, 3_000);
         }
         if (!viewerDiagMsgHandler) {
             viewerDiagMsgHandler = ev => {
-                if (ev?.data?.type === "sse-viewer-diag" && ev.data.diag) {
+                const type = ev?.data?.type;
+                if (type === "sse-viewer-diag" && ev.data.diag) {
                     logDiag(`viewer-diag host="${ev.data.host || "?"}" ${JSON.stringify(ev.data.diag)}`);
+                } else if (type === "sse-toggle-expand") {
+                    toggleInCallViewerExpand();
+                } else if (type === "sse-stream-ended") {
+                    logDiag(`stream-ended received host="${ev.data.host || "?"}" reason=${ev.data.reason || "?"}`);
+                    if (inCallViewerUrl) {
+                        roomLiveCache.set(inCallViewerUrl, { alive: false, checkedAt: Date.now(), pending: false });
+                    }
+                    closeInCallViewer();
+                    scheduleDomSync();
                 }
             };
             window.addEventListener("message", viewerDiagMsgHandler);

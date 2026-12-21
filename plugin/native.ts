@@ -65,6 +65,48 @@ export async function appendDiagnosticLog(_ev: IpcMainInvokeEvent, line: string)
     return { ok: true };
 }
 
+/**
+ * Checks whether a remote ScreenShare Enhanced room URL is currently live from the Electron main process
+ * (avoids renderer CORS/CSP issues on macOS/Linux/Windows and responds fast).
+ */
+export async function checkRoomAlive(_ev: IpcMainInvokeEvent, watchUrl: string): Promise<{ alive: boolean; status: number }> {
+    try {
+        const u = new URL(watchUrl);
+        if (u.protocol !== "https:" && u.protocol !== "http:") return { alive: false, status: 0 };
+        const room = u.searchParams.get("room") || "";
+        const token = u.searchParams.get("token") || "";
+        if (!room || !token) return { alive: false, status: 0 };
+
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 4_500);
+        try {
+            const res = await fetch(
+                `${u.origin}/api/room-alive?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                { method: "GET", signal: ctrl.signal }
+            );
+            if (res.ok) {
+                const json: any = await res.json().catch(() => null);
+                return { alive: json?.alive === true, status: res.status };
+            }
+            if (res.status === 404) {
+                const text = await res.text().catch(() => "");
+                if (!text.includes('"alive"')) {
+                    const prev = await fetch(
+                        `${u.origin}/preview.jpg?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                        { method: "GET", signal: ctrl.signal }
+                    );
+                    return { alive: prev.ok, status: prev.status };
+                }
+            }
+            return { alive: false, status: res.status };
+        } finally {
+            clearTimeout(timer);
+        }
+    } catch {
+        return { alive: false, status: 0 };
+    }
+}
+
 function resolveDaemonBinary(): string | null {
     const exe = process.platform === "win32" ? "screenshare-daemon.exe" : "screenshare-daemon";
     const home = app.getPath("home");

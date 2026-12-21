@@ -1,7 +1,7 @@
 //! Zero-dependency standalone P2P WebRTC viewer page served directly by screenshare-daemon.
 //! Minimalist hover-only SVG stats icon, zero button clutter, rich diagnostics report inside Stats HUD.
 
-pub const WATCH_HTML: &str = r#"<!doctype html>
+pub const WATCH_HTML: &str = r##"<!doctype html>
 <html lang="es">
 <head>
 <meta charset="utf-8" />
@@ -69,11 +69,17 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
     const open = hud.classList.toggle("open");
     document.body.classList.toggle("hud-open", open);
   };
-  document.addEventListener("click", () => {
+  document.addEventListener("click", (e) => {
+    if (e.target && e.target.closest && (e.target.closest("#hud") || e.target.closest("#hudBtn"))) return;
     if (video.muted && video.srcObject) {
       video.muted = false;
       video.play().catch(() => {});
     }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "sse-toggle-expand" }, "*");
+      }
+    } catch {}
   });
 
   function setStatus(text, cls) {
@@ -603,6 +609,11 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
           if (pc) pc.close();
           for (const cpc of childPcs.values()) { try { cpc.close(); } catch {} }
           childPcs.clear();
+          try {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: "sse-stream-ended", host: hostLabel, reason: msg.reason || "closed" }, "*");
+            }
+          } catch {}
         }
       } catch (e) {
         lastError = String(e && e.message || e);
@@ -610,7 +621,14 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
       }
     };
     ws.onerror = () => { lastError = "Error WebSocket"; };
-    ws.onclose = () => setStatus("Desconectado", "err");
+    ws.onclose = () => {
+      setStatus("Desconectado", "err");
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "sse-stream-ended", host: hostLabel, reason: "ws-closed" }, "*");
+        }
+      } catch {}
+    };
   }
 
   connect();
@@ -618,4 +636,4 @@ pub const WATCH_HTML: &str = r#"<!doctype html>
 </script>
 </body>
 </html>
-"#;
+"##;

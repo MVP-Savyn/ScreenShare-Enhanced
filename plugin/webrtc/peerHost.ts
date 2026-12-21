@@ -1,5 +1,5 @@
 import type { ShareProfile, StreamStats } from "../types.ts";
-import { applyCodecPreference, selectCommonCodec, tuneOpusStereoSdp, tuneVideoBitrateSdp } from "./sdp.ts";
+import { applyCodecPreference, prioritizeCodecInSdp, selectCommonCodec, tuneOpusStereoSdp, tuneVideoBitrateSdp } from "./sdp.ts";
 
 export interface HostSessionOptions {
     stream: MediaStream;
@@ -206,7 +206,8 @@ export class ScreenShareHostSession {
         const offer = await pc.createOffer();
         let applied = false;
         try {
-            let tunedSdp = tuneOpusStereoSdp(offer.sdp || "", this.profile.opusBitrateBps);
+            let tunedSdp = prioritizeCodecInSdp(offer.sdp || "", chosenCodec);
+            tunedSdp = tuneOpusStereoSdp(tunedSdp, this.profile.opusBitrateBps);
             tunedSdp = tuneVideoBitrateSdp(tunedSdp, this.profile.minBitrateBps, this.profile.maxBitrateBps);
             await pc.setLocalDescription({ type: offer.type, sdp: tunedSdp });
             applied = true;

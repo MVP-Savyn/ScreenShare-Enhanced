@@ -1190,7 +1190,7 @@
     display: none !important;
 }
 
-/* === In-Tile Embedded Stream Viewer (plays right over the friend's call card, zero button clutter!) === */
+/* === In-Tile Embedded Stream Viewer (click anywhere to expand/restore like native Discord!) === */
 .sse-incall-viewer {
     position: absolute;
     inset: 0;
@@ -1198,7 +1198,17 @@
     background: #000;
     border-radius: inherit;
     overflow: hidden;
+    cursor: pointer;
     box-shadow: inset 0 0 0 2px rgba(245, 197, 66, 0.72);
+    transition: box-shadow 0.16s ease;
+}
+
+.sse-incall-viewer.expanded {
+    position: absolute;
+    inset: 0;
+    z-index: 45;
+    border-radius: 0;
+    box-shadow: none;
 }
 
 .sse-incall-viewer.floating {

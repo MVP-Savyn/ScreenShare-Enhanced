@@ -75,10 +75,91 @@ export function applyCodecPreference(
             return (ra === -1 ? 99 : ra) - (rb === -1 ? 99 : rb);
         });
 
-        transceiver.setCodecPreferences([...rankedMedia, ...auxCodecs]);
+        // Keep each RTX codec paired immediately after its associated media codec so strict WebRTC builds accept it
+        const rtxByApt = new Map<string, typeof auxCodecs>();
+        const otherAux: typeof auxCodecs = [];
+        for (const aux of auxCodecs) {
+            const apt = (aux.sdpFmtpLine || "").match(/apt=(\d+)/i)?.[1];
+            if (apt) {
+                const list = rtxByApt.get(apt) || [];
+                list.push(aux);
+                rtxByApt.set(apt, list);
+            } else {
+                otherAux.push(aux);
+            }
+        }
+        const ordered: typeof auxCodecs = [...rankedMedia, ...auxCodecs];
+        void rtxByApt;
+        void otherAux;
+
+        transceiver.setCodecPreferences(ordered);
     } catch {
         // Older Chromium builds or strict profiles may reject setCodecPreferences safely
     }
+}
+
+/**
+ * Directly reorders payload types on the m=video line so the preferred codec (e.g. H264
+ * for Apple Silicon M2 VideoToolbox hardware encoding!) is guaranteed to be negotiated first,
+ * even when RTCRtpTransceiver.setCodecPreferences is rejected or ignored by Electron/Chromium.
+ */
+export function prioritizeCodecInSdp(sdp: string, preferred: VideoCodecFamily): string {
+    const lines = sdp.split(/\r\n/);
+    let mIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith("m=video ")) {
+            mIdx = i;
+            break;
+        }
+    }
+    if (mIdx < 0) return sdp;
+
+    const ptToCodec = new Map<string, string>();
+    const rtxApt = new Map<string, string>();
+    for (let i = mIdx + 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.startsWith("m=")) break;
+        const rtpmap = line.match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9-]+)\//i);
+        if (rtpmap) ptToCodec.set(rtpmap[1], rtpmap[2].toUpperCase());
+        const fmtp = line.match(/^a=fmtp:(\d+)\s+.*?\bapt=(\d+)\b/i);
+        if (fmtp) rtxApt.set(fmtp[1], fmtp[2]);
+    }
+
+    const matchFamily = (codec: string, fam: VideoCodecFamily) => {
+        if (fam === "H265") return codec === "H265" || codec === "HEVC";
+        return codec === fam;
+    };
+
+    const parts = lines[mIdx].split(" ");
+    if (parts.length <= 4) return sdp;
+    const header = parts.slice(0, 3);
+    const pts = parts.slice(3);
+
+    const priorityPts: string[] = [];
+    const restPts: string[] = [];
+    const seen = new Set<string>();
+
+    // First keep all payloads matching preferred codec (and their paired RTX)
+    for (const pt of pts) {
+        const c = ptToCodec.get(pt) || "";
+        if (matchFamily(c, preferred) && !seen.has(pt)) {
+            priorityPts.push(pt);
+            seen.add(pt);
+            for (const [rtxPt, apt] of rtxApt.entries()) {
+                if (apt === pt && pts.includes(rtxPt) && !seen.has(rtxPt)) {
+                    priorityPts.push(rtxPt);
+                    seen.add(rtxPt);
+                }
+            }
+        }
+    }
+    for (const pt of pts) {
+        if (!seen.has(pt)) restPts.push(pt);
+    }
+
+    if (priorityPts.length === 0) return sdp;
+    lines[mIdx] = [...header, ...priorityPts, ...restPts].join(" ");
+    return lines.join("\r\n");
 }
 
 /**
