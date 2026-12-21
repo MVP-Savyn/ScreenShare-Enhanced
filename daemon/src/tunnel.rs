@@ -8,6 +8,7 @@ use crate::utils::get_data_dir;
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -119,6 +120,48 @@ pub struct TunnelManager {
     generation: Mutex<u64>,
 }
 
+const CLOUDFLARED_VERSION: &str = "2026.12.2";
+
+/// Pinned official Cloudflare release SHA-256 digests so downloads are integrity-verified before execution.
+fn expected_cloudflared_sha256() -> Option<&'static str> {
+    if cfg!(windows) {
+        if cfg!(target_arch = "aarch64") {
+            None
+        } else {
+            Some("6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264")
+        }
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            Some("9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3")
+        } else {
+            Some("f64432dc7b116f78f70853900cc2bb2fd8bc2d9b38acd704b23dcdce2cacfa97")
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        Some("4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947")
+    } else {
+        Some("758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2")
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn verify_download_checksum(path: &PathBuf, expected: &str) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("checksum read error: {e}"))?;
+    let actual = sha256_hex(&data);
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "cloudflared SHA-256 mismatch! expected={expected} actual={actual} — descarga descartada por seguridad"
+        ));
+    }
+    info!("cloudflared SHA-256 verified OK ({CLOUDFLARED_VERSION})");
+    Ok(())
+}
+
 impl TunnelManager {
     pub fn new(guard: Arc<ProcessGuard>) -> Self {
         let installed = Self::find_cloudflared_binary().is_some();
@@ -192,18 +235,15 @@ impl TunnelManager {
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
         if cfg!(windows) {
             format!(
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-{}.exe",
-                arch
+                "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/cloudflared-windows-{arch}.exe"
             )
         } else if cfg!(target_os = "macos") {
             format!(
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{}.tgz",
-                arch
+                "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/cloudflared-darwin-{arch}.tgz"
             )
         } else {
             format!(
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{}",
-                arch
+                "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/cloudflared-linux-{arch}"
             )
         }
     }
@@ -252,6 +292,9 @@ impl TunnelManager {
             }
             let _ = file.flush().await;
             drop(file);
+            if let Some(expected) = expected_cloudflared_sha256() {
+                verify_download_checksum(&tmp_tgz, expected)?;
+            }
             let status = Command::new("tar")
                 .args(["-xzf", &tmp_tgz.to_string_lossy(), "-C", &dest.parent().unwrap().to_string_lossy()])
                 .status()
@@ -276,6 +319,9 @@ impl TunnelManager {
             }
             file.flush().await.map_err(|e| format!("flush error: {e}"))?;
             drop(file);
+            if let Some(expected) = expected_cloudflared_sha256() {
+                verify_download_checksum(&tmp, expected)?;
+            }
             tokio::fs::rename(&tmp, &dest)
                 .await
                 .map_err(|e| format!("rename bin: {e}"))?;
@@ -492,5 +538,13 @@ mod tests {
             .map(|m| m.as_str())
             .find(|u| is_valid_quick_tunnel_url(u));
         assert_eq!(found, Some("https://happy-gold-stream-test.trycloudflare.com"));
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

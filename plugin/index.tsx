@@ -556,14 +556,21 @@ function buildIceServers(): RTCIceServer[] {
         { urls: "stun:stun.l.google.com:19302" },
         { urls: "stun:stun.cloudflare.com:3478" }
     ];
-    const turnUrl = String(settings.store.customTurnUrl || "").trim();
-    if (turnUrl) {
-        const entry: RTCIceServer = { urls: turnUrl };
-        const u = String(settings.store.customTurnUser || "").trim();
-        const p = String(settings.store.customTurnPass || "").trim();
-        if (u) entry.username = u;
-        if (p) entry.credential = p;
-        servers.push(entry);
+    const rawTurn = String(settings.store.customTurnUrl || "").trim();
+    if (rawTurn) {
+        const lower = rawTurn.toLowerCase();
+        // UDP-only policy: avoid TCP/TLS TURN latency and head-of-line blocking
+        if (!lower.startsWith("turns:") && !lower.includes("transport=tcp")) {
+            const hp = rawTurn.replace(/^turn:/i, "").split("?")[0].trim();
+            if (hp) {
+                const entry: RTCIceServer = { urls: `turn:${hp}?transport=udp` };
+                const u = String(settings.store.customTurnUser || "").trim();
+                const p = String(settings.store.customTurnPass || "").trim();
+                if (u) entry.username = u;
+                if (p) entry.credential = p;
+                servers.push(entry);
+            }
+        }
     }
     return servers;
 }
@@ -1509,7 +1516,16 @@ async function startShareFlow(
     mountOverlay();
     syncVoiceCallButtonLiveState();
 
-    const preferTunnel = Boolean(settings.store.autoTunnel) && !String(settings.store.customSignalingUrl || "").trim();
+    const customWatchBase = String(settings.store.customWatchBaseUrl || "").trim();
+    const preferTunnel = Boolean(settings.store.autoTunnel) && !customWatchBase && !String(settings.store.customSignalingUrl || "").trim();
+    const uploadBudgetMbps = Number(settings.store.uploadBudgetMbps || 0) || 0;
+    const maxDirectViewers = Number(settings.store.maxDirectViewers || 3) || 3;
+    const maxRelayViewers = Number(settings.store.maxRelayViewers ?? 2);
+    const turnUrl = String(settings.store.customTurnUrl || "").trim();
+    const turnUsername = String(settings.store.customTurnUser || "").trim();
+    const turnCredential = String(settings.store.customTurnPass || "").trim();
+    const turnRestSecret = String(settings.store.turnRestSecret || "").trim();
+    const forceTurnRelay = Boolean(settings.store.forceTurnRelay) && Boolean(turnUrl);
     const nativeHandle = source
         ? (source.hwnd || Number(String(source.id || "").match(/^(?:screen|window):(\d+)/)?.[1] || 0))
         : 0;
@@ -1525,7 +1541,20 @@ async function startShareFlow(
                 hostName,
                 profile: profile.label,
                 sourceTitle: shareTitle,
-                preferTunnel
+                preferTunnel,
+                streamBitrateBps: profile.maxBitrateBps,
+                maxWidth: profile.width,
+                maxHeight: profile.height,
+                maxFps: profile.fps,
+                uploadBudgetMbps,
+                maxDirectViewers,
+                maxRelayViewers,
+                customWatchBaseUrl: customWatchBase || undefined,
+                turnUrl: turnUrl || undefined,
+                turnUsername: turnUsername || undefined,
+                turnCredential: turnCredential || undefined,
+                turnRestSecret: turnRestSecret || undefined,
+                forceTurnRelay
             }),
             canTryNative
                 ? native.startNativeStream({
@@ -1612,8 +1641,10 @@ async function startShareFlow(
                         logDiag(
                             `host-stats enc="${st.encoder || "?"}" hw=${st.hardware} adapter="${st.adapter || "?"}" ` +
                             `res=${st.width || profile.width}x${st.height || profile.height} fps=${st.encodedFps ?? 0} ` +
-                            `mbps=${st.mbps ?? 0} pkts=${st.packetsSent ?? 0} kf=${st.keyframes ?? 0} viewers=${st.viewers ?? 0} ` +
-                            `err=${st.lastError || "none"}`
+                            `mbps=${st.mbps ?? 0} effBr=${Math.round((st.effectiveBitrateBps || 0) / 1000)}k ` +
+                            `loss=${st.worstLossPct ?? 0}% rtt=${st.maxRttMs != null ? Math.round(st.maxRttMs) : "-"}ms ` +
+                            `pkts=${st.packetsSent ?? 0} kf=${st.keyframes ?? 0} viewers=${st.viewers ?? 0} ` +
+                            `(d:${st.directViewers ?? 0} s:${st.swarmViewers ?? 0} r:${st.relayViewers ?? 0}) err=${st.lastError || "none"}`
                         );
                     }
                     if (
@@ -1639,12 +1670,12 @@ async function startShareFlow(
                         height: st.height || profile.height,
                         fps: Math.round(st.encodedFps || 0),
                         mbps: Number(Number(st.mbps || 0).toFixed(2)),
-                        rttMs: 0,
-                        packetsLost: 0,
+                        rttMs: st.maxRttMs != null ? Math.round(st.maxRttMs) : 0,
+                        packetsLost: Math.round(st.worstLossPct || 0),
                         viewers: Number(st.viewers || 0),
                         viewerNames: Array.isArray(st.viewerNames) ? st.viewerNames : [],
-                        linkType: "P2P Directo",
-                        audioMode: "Zero-Copy GPU"
+                        linkType: forceTurnRelay ? "Relay TURN" : "P2P Directo",
+                        audioMode: "Opus 128k"
                     };
                     updateOverlayStats();
                 }
@@ -1733,6 +1764,7 @@ async function startShareFlow(
         roomId: room.roomId,
         hostToken: room.hostToken,
         iceServers: buildIceServers(),
+        iceTransportPolicy: forceTurnRelay ? "relay" : "all",
         audioModeLabel: audioMode,
         onStatus: s => {
             if (activeShare === pendingState) pendingState.status = s;
@@ -2229,6 +2261,7 @@ let inCallViewerRoot: HTMLElement | null = null;
 let inCallViewerUrl: string | null = null;
 let inCallViewerTile: HTMLElement | null = null;
 let inCallViewerExpanded = false;
+const ownedClipSessions = new Set<string>();
 let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let viewerDiagMsgHandler: ((ev: MessageEvent) => void) | null = null;
 let liveCheckTimer: number | null = null;
@@ -2361,6 +2394,15 @@ function closeInCallViewer() {
         window.removeEventListener("keydown", inCallViewerKeyHandler, true);
         inCallViewerKeyHandler = null;
     }
+    if (ownedClipSessions.size > 0) {
+        const native = getNative();
+        for (const sid of Array.from(ownedClipSessions)) {
+            ownedClipSessions.delete(sid);
+            if (typeof native?.clipSessionCleanup === "function") {
+                void native.clipSessionCleanup(sid).catch(() => {});
+            }
+        }
+    }
     if (inCallViewerRoot) {
         const iframe = inCallViewerRoot.querySelector("iframe");
         if (iframe) iframe.src = "about:blank";
@@ -2379,6 +2421,12 @@ function buildEmbedWatchUrl(rawUrl: string): string {
             const me = UserStore.getCurrentUser();
             const myName = me?.globalName || me?.username || "";
             if (myName) u.searchParams.set("name", myName);
+        }
+        if (settings.store.clipsEnabled) {
+            u.searchParams.set("clips", "1");
+            u.searchParams.set("clipSec", String(settings.store.clipDurationSec || "60"));
+            u.searchParams.set("clipRam", String(settings.store.clipRamLimitMb || "300"));
+            u.searchParams.set("clipSpill", settings.store.clipDiskSpill === false ? "0" : "1");
         }
         return u.toString();
     } catch {
@@ -2871,6 +2919,68 @@ export default definePlugin({
                     }
                     closeInCallViewer();
                     scheduleDomSync();
+                } else if (typeof type === "string" && type.startsWith("sse-clip-") && ev.data?.reqId) {
+                    const viewerIframe = inCallViewerRoot?.querySelector("iframe");
+                    if (!viewerIframe || ev.source !== viewerIframe.contentWindow) return;
+                    const srcWin = ev.source as Window | null;
+                    const reply = (result: any) => {
+                        try {
+                            srcWin?.postMessage({ type: "sse-clip-reply", reqId: ev.data.reqId, result }, "*");
+                        } catch {}
+                    };
+                    const native = getNative();
+                    if (!native) {
+                        reply({ ok: false, error: "native_unavailable" });
+                        return;
+                    }
+                    if (type === "sse-clip-init" && typeof native.clipSessionInit === "function") {
+                        const sid = String(ev.data.sessionId || "").trim();
+                        if (!/^[a-zA-Z0-9_-]{4,64}$/.test(sid)) { reply({ ok: false, error: "invalid_session" }); return; }
+                        ownedClipSessions.add(sid);
+                        void native.clipSessionInit(sid).then(reply).catch(() => reply({ ok: false }));
+                    } else if (type === "sse-clip-spill" && typeof native.clipSpillChunk === "function") {
+                        const sid = String(ev.data.sessionId || "").trim();
+                        if (!ownedClipSessions.has(sid)) { reply({ ok: false, error: "unowned_session" }); return; }
+                        const data = ev.data.data instanceof ArrayBuffer ? new Uint8Array(ev.data.data) : ev.data.data;
+                        void native.clipSpillChunk(sid, ev.data.chunkId, data).then(reply).catch(() => reply({ ok: false }));
+                    } else if (type === "sse-clip-delete" && typeof native.clipDeleteChunk === "function") {
+                        const sid = String(ev.data.sessionId || "").trim();
+                        if (!ownedClipSessions.has(sid)) { reply({ ok: false, error: "unowned_session" }); return; }
+                        void native.clipDeleteChunk(sid, ev.data.chunkId).then(reply).catch(() => reply({ ok: false }));
+                    } else if (type === "sse-clip-save" && typeof native.clipSaveAssembled === "function") {
+                        const sid = String(ev.data.sessionId || "").trim();
+                        const parts = Array.isArray(ev.data.parts) ? ev.data.parts : [];
+                        const needsDisk = parts.some((p: any) => p?.kind === "disk");
+                        if (!/^[a-zA-Z0-9_-]{4,64}$/.test(sid) || (needsDisk && !ownedClipSessions.has(sid))) {
+                            reply({ ok: false, error: "unowned_session" });
+                            return;
+                        }
+                        void native.clipSaveAssembled({
+                            sessionId: sid,
+                            hostName: ev.data.hostName,
+                            ext: ev.data.ext,
+                            format: ev.data.format,
+                            baseTimecodeMs: ev.data.baseTimecodeMs,
+                            videoWidth: ev.data.videoWidth,
+                            videoHeight: ev.data.videoHeight,
+                            initBytes: ev.data.initBytes,
+                            parts
+                        }).then((res: any) => {
+                            if (res?.ok && res?.path) {
+                                showToast(`Clip guardado: ${res.path}`);
+                            }
+                            reply(res);
+                        }).catch(() => reply({ ok: false }));
+                    } else if (type === "sse-clip-cleanup" && typeof native.clipSessionCleanup === "function") {
+                        const sid = String(ev.data.sessionId || "").trim();
+                        if (!ownedClipSessions.has(sid)) { reply({ ok: false, error: "unowned_session" }); return; }
+                        ownedClipSessions.delete(sid);
+                        void native.clipSessionCleanup(sid).then(reply).catch(() => reply({ ok: false }));
+                    } else if (type === "sse-clip-open-folder" && typeof native.clipOpenFolder === "function") {
+                        void native.clipOpenFolder().then(reply).catch(() => reply({ ok: false }));
+                    } else {
+                        reply({ ok: false, error: "unsupported" });
+                    }
                 }
             };
             window.addEventListener("message", viewerDiagMsgHandler);

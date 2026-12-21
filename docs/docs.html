@@ -142,9 +142,11 @@
         <h2>4. Modelo de Seguridad y Privacidad</h2>
         <ul>
           <li><strong>Router de control aislado:</strong> escucha únicamente en <code>127.0.0.1</code>, exige header <code>x-screenshare-token</code> y <strong>no expone CORS permisivo</strong> (las llamadas salen desde el proceso principal de Electron, no desde fetch del navegador).</li>
-          <li><strong>Protección anti-DoS en <code>/ws</code>:</strong> rate-limit deslizante de <code>20</code> conexiones por cada <code>10s</code> (<code>HTTP 429</code>) y tope global de <code>100</code> peers por sala (<code>HTTP 503</code>).</li>
-          <li><strong>Tokens criptográficos:</strong> <code>join_token</code> de 128 bits y <code>host_token</code> de 192 bits comparados con <code>constant_time_eq</code>.</li>
-          <li><strong>Transparencia de IPs:</strong> en P2P/Swarm las IPs se comparten entre pares por naturaleza de ICE/WebRTC; usa <strong>Relay HTTPS</strong> cuando quieras ocultar la IP pública detrás de Cloudflare.</li>
+          <li><strong>Protección anti-DoS por IP en <code>/ws</code>:</strong> rate-limit deslizante de <code>8</code> conexiones por cada <code>10s</code> <em>por IP</em> (<code>HTTP 429</code>, sin bloquear a otros usuarios), tamaño máximo de frame/mensaje WS de <code>64 KB</code> y tope global de <code>100</code> peers por sala (<code>HTTP 503</code>).</li>
+          <li><strong>Tokens criptográficos aislados:</strong> <code>join_token</code> (128 bits), <code>host_token</code> (192 bits) y <code>preview_token</code> independiente para <code>/preview.jpg</code> con <code>Cache-Control: no-store, private</code> (el proxy de imágenes de Discord nunca cachea el token real de entrada).</li>
+          <li><strong>Integridad de <code>cloudflared</code>:</strong> versión fijada (<code>2026.12.2</code>) con verificación SHA-256 obligatoria antes de ejecutar el binario descargado.</li>
+          <li><strong>Audio eficiente y control de subida:</strong> Opus estéreo 48 kHz a <code>128 kbps</code> (codificado una sola vez y compartido entre todos los espectadores, ~24× menos ancho de banda que PCM crudo) y tope configurable de subida/directos/relay para proteger la conexión doméstica.</li>
+          <li><strong>Transparencia de IPs:</strong> en P2P/Swarm las IPs se comparten entre pares por naturaleza de ICE/WebRTC; usa <strong>Relay HTTPS</strong> o un servidor <strong>TURN propio</strong> con <code>forceTurnRelay</code> para ocultar tu IP pública.</li>
           <li><strong>Rich Presence:</strong> el botón de actividad enlaza únicamente al canal de voz de Discord y nunca incluye el token secreto de visualización.</li>
         </ul>
       </section>
@@ -184,8 +186,18 @@
         </ul>
       </section>
 
+      <section class="docs-card" id="doc-selfhost">
+        <h2>7. Servidor Propio Opcional (TURN / SFU para Audiencias Grandes)</h2>
+        <p>El uso normal es <strong>100 % gratis y sin configuración</strong>. Solo si tienes un VPS y quieres ocultar tu IP por TURN o retransmitir a <strong>10–200+ espectadores</strong> sin saturar ninguna red doméstica, incluye el stack Docker listo en <code>selfhost/</code>:</p>
+        <ul>
+          <li><strong><code>coturn</code> (TURN UDP propio):</strong> solo UDP (<code>turn:</code>, sin TCP/TLS para evitar latencia), compatible con <code>turnRestSecret</code> (<code>static-auth-secret</code> HMAC-SHA1 efímero: el secreto nunca sale del PC del host) y toggle <code>forceTurnRelay</code>. Funciona en <code>str0m</code> nativo (UDP), Electron y el visor web.</li>
+          <li><strong><code>LiveKit SFU</code> (opcional):</strong> incluido en <code>docker-compose.yml</code> con perfil <code>sfu</code> para que el host suba una sola copia al servidor y este la distribuya.</li>
+          <li><strong>Límites locales en Ajustes:</strong> <code>uploadBudgetMbps</code>, <code>maxDirectViewers</code> (defecto <code>3</code>) y <code>maxRelayViewers</code> (defecto <code>2</code>) protegen tu línea doméstica incluso sin VPS.</li>
+        </ul>
+      </section>
+
       <section class="docs-card" id="doc-compilar">
-        <h2>6. Compilar y Probar desde Código Fuente</h2>
+        <h2>8. Compilar y Probar desde Código Fuente</h2>
         <p>Requisitos: Node.js 20+, Rust (<code>cargo</code> toolchain MSVC en Windows) y acceso a PowerShell.</p>
         <pre><code>npm install
 npm run typecheck

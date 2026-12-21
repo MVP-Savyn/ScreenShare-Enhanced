@@ -9,6 +9,18 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+import {
+    cleanupAllClipSessions,
+    cleanupClipSession,
+    deleteClipChunk,
+    getClipOutputDir,
+    initClipSession,
+    saveAssembledClip,
+    spillClipChunk,
+    type ClipSavePayload,
+    type ClipSaveResult,
+    type ClipSpillResult
+} from "./clipSpool.ts";
 import type { AudioStatus, AudioTarget, DaemonSessionInfo, NativeCaptureSource, RoomInfo, SystemCapabilities } from "./types.ts";
 
 // Extend CSP additively so local daemon WS/HTTP and Cloudflare Quick Tunnel signaling & in-call iframes work cleanly
@@ -16,6 +28,39 @@ CspPolicies["http://127.0.0.1:*"] = [...ConnectSrc, "frame-src"];
 CspPolicies["ws://127.0.0.1:*"] = ConnectSrc;
 CspPolicies["https://*.trycloudflare.com"] = [...ConnectSrc, ...ImageAndMediaSrc, "frame-src"];
 CspPolicies["wss://*.trycloudflare.com"] = ConnectSrc;
+
+function registerConfiguredSelfHostCsp(): void {
+    const candidates: string[] = [];
+    const appData = process.env.APPDATA || path.join(os.homedir(), ".config");
+    for (const root of ["Vencord", "Equicord", "SuperCord"]) {
+        candidates.push(path.join(appData, root, "settings", "settings.json"));
+    }
+    for (const file of candidates) {
+        try {
+            if (!fs.existsSync(file)) continue;
+            const json = JSON.parse(fs.readFileSync(file, "utf8"));
+            const s = json?.plugins?.ScreenShareEnhanced;
+            if (!s) continue;
+            for (const raw of [s.customSignalingUrl, s.customWatchBaseUrl, s.customSfuUrl]) {
+                const val = String(raw || "").trim();
+                if (!val) continue;
+                try {
+                    const u = new URL(val);
+                    if (u.protocol === "https:" || u.protocol === "http:") {
+                        CspPolicies[u.origin] = [...ConnectSrc, ...ImageAndMediaSrc, "frame-src"];
+                        const wsProto = u.protocol === "https:" ? "wss:" : "ws:";
+                        CspPolicies[`${wsProto}//${u.host}`] = ConnectSrc;
+                    } else if (u.protocol === "wss:" || u.protocol === "ws:") {
+                        CspPolicies[u.origin] = ConnectSrc;
+                        const httpProto = u.protocol === "wss:" ? "https:" : "http:";
+                        CspPolicies[`${httpProto}//${u.host}`] = [...ConnectSrc, ...ImageAndMediaSrc, "frame-src"];
+                    }
+                } catch {}
+            }
+        } catch {}
+    }
+}
+registerConfiguredSelfHostCsp();
 
 interface DaemonHandle {
     child: ChildProcess;
@@ -298,6 +343,7 @@ function stopDaemonSync(): void {
 
 app.once("before-quit", () => {
     stopDaemonSync();
+    cleanupAllClipSessions();
     if (pipWindow && !pipWindow.isDestroyed()) {
         try { pipWindow.destroy(); } catch {}
     }
@@ -490,7 +536,25 @@ export async function listCaptureSources(_ev: IpcMainInvokeEvent): Promise<{
 
 export async function createRoom(
     _ev: IpcMainInvokeEvent,
-    payload: { hostName?: string; profile?: string; sourceTitle?: string; preferTunnel?: boolean }
+    payload: {
+        hostName?: string;
+        profile?: string;
+        sourceTitle?: string;
+        preferTunnel?: boolean;
+        streamBitrateBps?: number;
+        maxWidth?: number;
+        maxHeight?: number;
+        maxFps?: number;
+        uploadBudgetMbps?: number;
+        maxDirectViewers?: number;
+        maxRelayViewers?: number;
+        customWatchBaseUrl?: string;
+        turnUrl?: string;
+        turnUsername?: string;
+        turnCredential?: string;
+        turnRestSecret?: string;
+        forceTurnRelay?: boolean;
+    }
 ): Promise<{ room: RoomInfo; daemon: DaemonSessionInfo }> {
     const daemon = await ensureDaemon();
     const room = await daemonFetch<RoomInfo>(daemon, "POST", "/api/room/create", payload);
@@ -692,6 +756,68 @@ export async function allowInFirewall(_ev: IpcMainInvokeEvent): Promise<{
             ? "Permisos de Firewall activados para P2P directo."
             : "No se pudo confirmar la regla de Firewall. Inténtalo de nuevo."
     };
+}
+
+export async function clipSessionInit(
+    _ev: IpcMainInvokeEvent,
+    sessionId: string
+): Promise<{ ok: boolean; spoolDir: string; diskFreeBytes: number }> {
+    return initClipSession(sessionId);
+}
+
+export async function clipSpillChunk(
+    _ev: IpcMainInvokeEvent,
+    sessionId: string,
+    chunkId: number,
+    data: Uint8Array | ArrayBuffer
+): Promise<ClipSpillResult> {
+    return spillClipChunk(sessionId, chunkId, data);
+}
+
+export async function clipDeleteChunk(
+    _ev: IpcMainInvokeEvent,
+    sessionId: string,
+    chunkId: number
+): Promise<{ ok: boolean }> {
+    return deleteClipChunk(sessionId, chunkId);
+}
+
+export async function clipSaveAssembled(
+    _ev: IpcMainInvokeEvent,
+    payload: ClipSavePayload
+): Promise<ClipSaveResult> {
+    let videosDir: string | undefined;
+    try {
+        videosDir = app.getPath("videos");
+    } catch {
+        try { videosDir = app.getPath("downloads"); } catch {}
+    }
+    const res = await saveAssembledClip(payload, videosDir);
+    if (res.ok && res.path) {
+        writeLogLine("CLIP", `Saved clip path="${res.path}" size=${res.sizeBytes || 0}B format=${payload.format || "webm-clusters"}`);
+    } else {
+        writeLogLine("CLIP", `Save failed err=${res.error || "unknown"}`);
+    }
+    return res;
+}
+
+export async function clipSessionCleanup(
+    _ev: IpcMainInvokeEvent,
+    sessionId: string
+): Promise<{ ok: boolean }> {
+    return cleanupClipSession(sessionId);
+}
+
+export async function clipOpenFolder(_ev: IpcMainInvokeEvent): Promise<{ ok: boolean }> {
+    try {
+        let videosDir: string | undefined;
+        try { videosDir = app.getPath("videos"); } catch {}
+        const dir = getClipOutputDir(videosDir);
+        await shell.openPath(dir);
+        return { ok: true };
+    } catch {
+        return { ok: false };
+    }
 }
 
 export async function openPopoutPip(_ev: IpcMainInvokeEvent, url: string): Promise<{ ok: boolean }> {

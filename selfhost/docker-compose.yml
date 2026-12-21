@@ -1,0 +1,27 @@
+# Opcional: Stack autoalojado para ScreenShare Enhanced
+# 100% innecesario para el uso normal gratis (P2P + Swarm + Cloudflare Quick Tunnel).
+# Úsalo solo si tienes un VPS propio y quieres:
+#   - `coturn`: ocultar IPs (solo TURN relay) o atravesar NAT simétrico imposible.
+#   - `livekit`: audiencias grandes (10–200+ espectadores) subiendo UNA sola copia desde el host.
+
+services:
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    container_name: sse-coturn
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./coturn.conf:/etc/coturn/turnserver.conf:ro
+    # Edita coturn.conf antes de arrancar: sustituye CHANGE_ME_SECRET y TU_IP_PUBLICA.
+
+  livekit:
+    image: livekit/livekit-server:v1.8
+    container_name: sse-livekit
+    restart: unless-stopped
+    profiles: ["sfu"]
+    network_mode: host
+    command: --config /etc/livekit.yaml
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    # Para activar el SFU además de coturn:
+    #   docker compose --profile sfu up -d

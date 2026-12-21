@@ -8,6 +8,7 @@ export interface HostSessionOptions {
     roomId: string;
     hostToken: string;
     iceServers: RTCIceServer[];
+    iceTransportPolicy?: RTCIceTransportPolicy;
     audioModeLabel: string;
     onStats?: (stats: StreamStats) => void;
     onStatus?: (status: string) => void;
@@ -139,7 +140,10 @@ export class ScreenShareHostSession {
 
     private async connectViewer(peerId: string, name: string, codecs: string[]): Promise<void> {
         this.removeViewer(peerId);
-        const pc = new RTCPeerConnection({ iceServers: this.opts.iceServers });
+        const pc = new RTCPeerConnection({
+            iceServers: this.opts.iceServers,
+            iceTransportPolicy: this.opts.iceTransportPolicy || "all"
+        });
         const peer: ViewerPeer = {
             id: peerId,
             name,

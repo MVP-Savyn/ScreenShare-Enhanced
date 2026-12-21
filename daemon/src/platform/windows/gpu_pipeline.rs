@@ -1136,6 +1136,21 @@ impl LiveGpuStreamer {
         }
     }
 
+    /// Hot-adjusts encoder mean bitrate without rebuilding WGC/D3D11 (used by RTCP/BWE congestion control).
+    pub fn set_bitrate_only(&self, bitrate_bps: u32) {
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.bitrate_bps = bitrate_bps.clamp(800_000, 60_000_000);
+        }
+    }
+
+    pub fn config_snapshot(&self) -> (u32, u32, u32, u32) {
+        if let Ok(cfg) = self.config.read() {
+            (cfg.width, cfg.height, cfg.fps, cfg.bitrate_bps)
+        } else {
+            (1920, 1080, 60, 10_000_000)
+        }
+    }
+
     pub fn stats(&self) -> StreamEngineStats {
         self.stats.read().map(|g| g.clone()).unwrap_or(StreamEngineStats {
             running: false,

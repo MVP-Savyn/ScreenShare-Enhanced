@@ -1,0 +1,16 @@
+# Configuración opcional de LiveKit SFU para audiencias grandes (10–200+ espectadores).
+# El host sube una sola copia de vídeo/audio al VPS y LiveKit la distribuye a todos.
+# Sustituye CHANGE_ME_API_KEY, CHANGE_ME_API_SECRET y domain/IP pública.
+
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+
+keys:
+  CHANGE_ME_API_KEY: CHANGE_ME_API_SECRET
+
+logging:
+  level: info

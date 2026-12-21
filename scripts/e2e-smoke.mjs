@@ -89,9 +89,10 @@ try {
     });
     assert.equal(createRes.status, 200);
     const room = await createRes.json();
-    assert.ok(room.roomId && room.joinToken);
+    assert.ok(room.roomId && room.joinToken && room.previewToken);
+    assert.notEqual(room.previewToken, room.joinToken, "previewToken must differ from joinToken");
 
-    // 4. /api/room-alive checks
+    // 4. /api/room-alive & /preview.jpg token isolation checks
     const aliveOk = await fetch(`${pub}/api/room-alive?room=${room.roomId}&token=${room.joinToken}`);
     assert.equal(aliveOk.status, 200);
     assert.equal((await aliveOk.json()).alive, true);
@@ -99,6 +100,13 @@ try {
     const aliveBad = await fetch(`${pub}/api/room-alive?room=${room.roomId}&token=badtoken`);
     assert.equal(aliveBad.status, 404);
     assert.equal((await aliveBad.json()).alive, false);
+
+    // /preview.jpg MUST reject joinToken (so Discord proxy cache never holds live joinToken)
+    const prevJoinRejected = await fetch(`${pub}/preview.jpg?room=${room.roomId}&token=${room.joinToken}`);
+    assert.equal(prevJoinRejected.status, 403);
+    // /preview.jpg with previewToken returns 404 (no image uploaded) instead of 403
+    const prevTokAllowed = await fetch(`${pub}/preview.jpg?room=${room.roomId}&token=${room.previewToken}`);
+    assert.equal(prevTokAllowed.status, 404);
 
     // 5. WebSocket viewer welcome check (uses global WebSocket in Node 22+)
     if (typeof WebSocket !== "undefined") {
@@ -110,6 +118,7 @@ try {
                 if (msg.type === "welcome") {
                     clearTimeout(t);
                     assert.equal(msg.roomId, room.roomId);
+                    assert.ok(Array.isArray(msg.iceServers) && msg.iceServers.length > 0, "welcome missing iceServers");
                     ws.close();
                     resolve();
                 }

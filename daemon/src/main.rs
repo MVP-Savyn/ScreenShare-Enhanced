@@ -1,10 +1,13 @@
+mod audio_opus;
 mod backend;
 mod media_rtc;
+mod net_nat;
 mod platform;
 mod process_guard;
 mod server;
 mod signaling;
 mod tunnel;
+mod turn_client;
 mod types;
 mod utils;
 mod watch_html;
@@ -14,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use crate::audio_opus::OpusBroadcaster;
 use crate::media_rtc::MediaRtcHub;
 use crate::platform::AudioManager;
 use crate::process_guard::{spawn_parent_watchdog, ProcessGuard};
@@ -139,8 +143,9 @@ async fn main() {
     let guard = Arc::new(ProcessGuard::new());
     let hub = Arc::new(SignalingHub::new());
     let audio = Arc::new(AudioManager::new());
+    let opus = Arc::new(OpusBroadcaster::new());
     let tunnel = Arc::new(TunnelManager::new(guard.clone()));
-    let media_rtc = Arc::new(MediaRtcHub::new());
+    let media_rtc = Arc::new(MediaRtcHub::new(opus.clone()));
 
     let pub_listener = match TcpListener::bind(("0.0.0.0", cli.media_port)).await {
         Ok(l) => l,
@@ -165,6 +170,7 @@ async fn main() {
         auth_token,
         hub: hub.clone(),
         audio: audio.clone(),
+        opus: opus.clone(),
         tunnel: tunnel.clone(),
         media_rtc: media_rtc.clone(),
     };
@@ -191,7 +197,11 @@ async fn main() {
 
     let c1 = shutdown.clone();
     let c2 = shutdown.clone();
-    let pub_srv = axum::serve(pub_listener, pub_app).with_graceful_shutdown(async move {
+    let pub_srv = axum::serve(
+        pub_listener,
+        pub_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         c1.cancelled().await;
     });
     let ctrl_srv = axum::serve(ctrl_listener, ctrl_app).with_graceful_shutdown(async move {
@@ -203,6 +213,7 @@ async fn main() {
     info!("Shutting down screenshare-daemon cleanly...");
     media_rtc.stop_streamer().await;
     hub.close_all("El sidecar de ScreenShare Enhanced se ha cerrado.");
+    opus.stop();
     audio.stop();
     tunnel.stop().await;
     drop(guard);

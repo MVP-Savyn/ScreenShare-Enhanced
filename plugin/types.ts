@@ -68,6 +68,7 @@ export interface RoomInfo {
     roomId: string;
     joinToken: string;
     hostToken: string;
+    previewToken?: string;
     hostName: string;
     profile: string;
     sourceTitle: string;

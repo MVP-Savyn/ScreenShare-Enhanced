@@ -1,7 +1,9 @@
+use crate::audio_opus::{f32_le_bytes_to_i16_le_bytes, OpusBroadcaster};
 use crate::media_rtc::MediaRtcHub;
 use crate::platform::{self, AudioManager};
 use crate::signaling::{PeerConn, SignalingHub};
 use crate::tunnel::TunnelManager;
+use crate::turn_client::TurnConfig;
 use crate::types::{AudioStartRequest, RoomCreateRequest};
 use crate::utils::{constant_time_eq, detect_lan_ip, generate_token};
 use crate::watch_html::WATCH_HTML;
@@ -9,18 +11,19 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        ConnectInfo, Query, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,8 +31,27 @@ pub struct AppState {
     pub auth_token: String,
     pub hub: Arc<SignalingHub>,
     pub audio: Arc<AudioManager>,
+    pub opus: Arc<OpusBroadcaster>,
     pub tunnel: Arc<TunnelManager>,
     pub media_rtc: Arc<MediaRtcHub>,
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> String {
+    // Only trust proxy forwarding headers when the TCP peer is loopback (e.g. cloudflared / local nginx).
+    if peer_addr.ip().is_loopback() {
+        if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
+            let trimmed = cf.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.to_string();
+            }
+        }
+    }
+    peer_addr.ip().to_string()
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -51,6 +73,10 @@ fn unauthorized() -> Response {
 }
 
 pub fn build_public_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
     Router::new()
         .route("/health", get(|| async { Json(serde_json::json!({ "ok": true, "service": "screenshare-enhanced" })) }))
         .route("/api/room-alive", get(api_room_alive))
@@ -58,7 +84,7 @@ pub fn build_public_router(state: AppState) -> Router {
         .route("/watch", get(watch_page_handler))
         .route("/preview.jpg", get(preview_image_handler))
         .route("/ws", get(ws_signaling_handler))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state)
 }
 
@@ -128,11 +154,11 @@ async fn watch_page_handler(
             desc = format!("En directo por {} • Perfil {} • P2P Directo", room.host_name, prof);
             if let Some(pub_url) = state.tunnel.state().public_url {
                 let base = pub_url.trim_end_matches('/');
-                og_image = format!("{}/preview.jpg?room={}&token={}", base, room_id, token);
+                og_image = format!("{}/preview.jpg?room={}&token={}", base, room_id, room.preview_token);
                 og_url = format!("{}/watch?room={}&token={}", base, room_id, token);
             } else if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
                 let proto = if host.contains("trycloudflare.com") { "https" } else { "http" };
-                og_image = format!("{}://{}/preview.jpg?room={}&token={}", proto, host, room_id, token);
+                og_image = format!("{}://{}/preview.jpg?room={}&token={}", proto, host, room_id, room.preview_token);
                 og_url = format!("{}://{}/watch?room={}&token={}", proto, host, room_id, token);
             }
         }
@@ -181,7 +207,7 @@ async fn preview_image_handler(
     let (Some(room_id), Some(token)) = (q.room.as_deref(), q.token.as_deref()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Some(room) = state.hub.validate_join(room_id, token, "viewer") else {
+    let Some(room) = state.hub.validate_preview(room_id, token) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let guard = room.preview_jpeg.read().await;
@@ -190,7 +216,7 @@ async fn preview_image_handler(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "public, max-age=300"),
+                (header::CACHE_CONTROL, "no-store, private"),
             ],
             bytes.clone(),
         )
@@ -227,6 +253,8 @@ struct WsJoinQuery {
 
 async fn ws_signaling_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<WsJoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -235,7 +263,8 @@ async fn ws_signaling_handler(
         return (StatusCode::FORBIDDEN, "invalid room or token").into_response();
     };
     if role == "viewer" {
-        if let Err(reason) = room.check_join_rate_limit() {
+        let client_ip = extract_client_ip(&headers, peer_addr);
+        if let Err(reason) = room.check_join_rate_limit_for_ip(&client_ip) {
             let status = if reason == "room_full" {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
@@ -250,7 +279,9 @@ async fn ws_signaling_handler(
         .unwrap_or_else(|| if role == "host" { "Host".to_string() } else { "Espectador".to_string() });
     let role_str = role.to_string();
 
-    ws.on_upgrade(move |socket| handle_signaling_socket(state, room, socket, role_str, name))
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_signaling_socket(state, room, socket, role_str, name))
 }
 
 async fn handle_signaling_socket(
@@ -282,6 +313,7 @@ async fn handle_signaling_socket(
 
     let profile = room.profile.read().await.clone();
     let source_title = room.source_title.read().await.clone();
+    let (ice_servers, ice_policy) = room.public_ice_config_json();
     let welcome = serde_json::json!({
         "type": "welcome",
         "peerId": peer_id,
@@ -293,6 +325,8 @@ async fn handle_signaling_socket(
         "parentPeerId": parent_peer_id,
         "swarmDirect": swarm_direct,
         "swarmDepth": swarm_depth,
+        "iceServers": ice_servers,
+        "iceTransportPolicy": ice_policy,
         "peers": room.peer_list()
     })
     .to_string();
@@ -357,7 +391,41 @@ async fn handle_signaling_socket(
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
                         match val.get("type").and_then(|v| v.as_str()) {
                             Some("stream-ready") => {
-                                room.mark_stream_ready(&peer_id);
+                                let attached_queued = room.mark_stream_ready(&peer_id);
+                                for (qid, pid, depth) in attached_queued {
+                                    let qname = room
+                                        .peers
+                                        .get(&qid)
+                                        .map(|p| p.meta.name.clone())
+                                        .unwrap_or_else(|| "Espectador".to_string());
+                                    state.media_rtc.mark_peer_swarm(&qid, qname.clone());
+                                    room.send_to(
+                                        &qid,
+                                        serde_json::json!({
+                                            "type": "swarm-attached",
+                                            "parentPeerId": pid,
+                                            "swarmDepth": depth
+                                        })
+                                        .to_string(),
+                                    );
+                                    room.send_to(
+                                        &pid,
+                                        serde_json::json!({
+                                            "type": "swarm-add-child",
+                                            "childId": qid,
+                                            "childName": qname
+                                        })
+                                        .to_string(),
+                                    );
+                                    tracing::info!("[swarm] Queued viewer {qid} attached to ready parent {pid} (depth={depth})");
+                                }
+                                continue;
+                            }
+                            Some("swarm-stats") => {
+                                let rtt = val.get("rttMs").and_then(|v| v.as_f64());
+                                let loss = val.get("lossPct").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                let can_relay = val.get("canRelay").and_then(|v| v.as_bool()).unwrap_or(false);
+                                room.update_peer_health(&peer_id, rtt, loss, can_relay);
                                 continue;
                             }
                             Some("viewer-diag") => {
@@ -408,13 +476,28 @@ async fn handle_signaling_socket(
                             Some("relay-start") => {
                                 if relay_task.is_none() {
                                     let reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("auto");
+                                    let want_pcm16 = val.get("audioCodec").and_then(|v| v.as_str()) == Some("pcm16");
+                                    if !room.try_acquire_relay_slot(&peer_id) {
+                                        tracing::warn!("[relay] Viewer {peer_id} denied: relay_full (max={})", room.max_relay_viewers);
+                                        room.send_to(
+                                            &peer_id,
+                                            serde_json::json!({
+                                                "type": "relay-denied",
+                                                "reason": "relay_full",
+                                                "maxRelay": room.max_relay_viewers
+                                            }).to_string(),
+                                        );
+                                        continue;
+                                    }
                                     #[cfg(windows)]
                                     if let Some(streamer) = state.media_rtc.streamer().await {
                                         // Stop unused UDP peer & free direct host slot while keeping viewer counted!
                                         room.mark_peer_relay_mode(&peer_id);
                                         let vname = room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
                                         state.media_rtc.mark_peer_relay(&peer_id, vname.clone());
+                                        state.opus.ensure_started(state.audio.clone());
                                         let mut vrx = streamer.subscribe();
+                                        let mut orx = state.opus.subscribe();
                                         let mut arx = state.audio.subscribe();
                                         let rtx = relay_tx.clone();
                                         let rtx_audio = relay_tx.clone();
@@ -422,8 +505,9 @@ async fn handle_signaling_socket(
                                         let room_clone = room.clone();
                                         streamer.request_keyframe();
                                         let init_stats = streamer.stats();
+                                        let audio_label = if want_pcm16 { "pcm-i16-48k" } else { "opus-48k-128k" };
                                         tracing::info!(
-                                            "[relay] Viewer {pid} ({vname}) switched to HTTPS/WSS H.264+Audio relay (reason={reason}) | host_adapter='{}' encoder='{}' hw={} running={} target_fps={} enc_fps={} pkts={} kf={} last_err={:?}",
+                                            "[relay] Viewer {pid} ({vname}) switched to HTTPS/WSS H.264+{audio_label} relay (reason={reason}) | host_adapter='{}' encoder='{}' hw={} running={} target_fps={} enc_fps={} pkts={} kf={} last_err={:?}",
                                             init_stats.adapter,
                                             init_stats.encoder,
                                             init_stats.hardware,
@@ -436,7 +520,7 @@ async fn handle_signaling_socket(
                                         );
                                         room_clone.send_to(
                                             &pid,
-                                            serde_json::json!({ "type": "relay-ready", "codec": "H264", "audio": "pcm-f32-48k", "host": init_stats }).to_string(),
+                                            serde_json::json!({ "type": "relay-ready", "codec": "H264", "audio": audio_label, "host": init_stats }).to_string(),
                                         );
                                         relay_task = Some(tokio::spawn(async move {
                                             let mut waited_kf = false;
@@ -451,14 +535,29 @@ async fn handle_signaling_socket(
                                             let mut warned_no_kf = false;
                                             loop {
                                                 tokio::select! {
-                                                    a_res = arx.recv() => {
+                                                    o_res = orx.recv(), if !want_pcm16 => {
+                                                        if let Ok(opkt) = o_res {
+                                                            // Tag 0x03 + sampleRate u32 LE + channels u16 LE + pts_us u64 LE + Opus frame (~320 B / 20 ms = 128 kbps!)
+                                                            let mut abuf = Vec::with_capacity(15 + opkt.data.len());
+                                                            abuf.push(0x03u8);
+                                                            abuf.extend_from_slice(&opkt.sample_rate.to_le_bytes());
+                                                            abuf.extend_from_slice(&opkt.channels.to_le_bytes());
+                                                            abuf.extend_from_slice(&opkt.pts_us.to_le_bytes());
+                                                            abuf.extend_from_slice(&opkt.data);
+                                                            if rtx_audio.try_send(abuf).is_ok() {
+                                                                sent_audio += 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    a_res = arx.recv(), if want_pcm16 => {
                                                         if let Ok(chunk) = a_res {
-                                                            // Audio packet tag 0x02 + sampleRate u32 LE + channels u16 LE + f32 LE stereo PCM
-                                                            let mut abuf = Vec::with_capacity(7 + chunk.pcm_f32_le.len());
-                                                            abuf.push(0x02u8);
+                                                            // Legacy fallback tag 0x04 + sampleRate u32 LE + channels u16 LE + clamped Int16 LE PCM
+                                                            let i16_bytes = f32_le_bytes_to_i16_le_bytes(&chunk.pcm_f32_le);
+                                                            let mut abuf = Vec::with_capacity(7 + i16_bytes.len());
+                                                            abuf.push(0x04u8);
                                                             abuf.extend_from_slice(&48_000u32.to_le_bytes());
                                                             abuf.extend_from_slice(&2u16.to_le_bytes());
-                                                            abuf.extend_from_slice(&chunk.pcm_f32_le);
+                                                            abuf.extend_from_slice(&i16_bytes);
                                                             if rtx_audio.try_send(abuf).is_ok() {
                                                                 sent_audio += 1;
                                                             }
@@ -553,6 +652,7 @@ async fn handle_signaling_socket(
                                         }));
                                         continue;
                                     } else {
+                                        room.release_relay_slot();
                                         tracing::warn!("[relay] Viewer {peer_id} requested relay-start (reason={reason}), but native GPU streamer is NOT active!");
                                         room.send_to(
                                             &peer_id,
@@ -680,6 +780,7 @@ async fn api_stream_start(
         match LiveGpuStreamer::start(target, req.width, req.height, req.fps, req.bitrate_bps) {
             Ok(streamer) => {
                 let st = streamer.stats();
+                state.opus.ensure_started(state.audio.clone());
                 state.media_rtc.set_streamer(Some(Arc::new(streamer))).await;
                 return Json(serde_json::json!({ "ok": true, "stats": st })).into_response();
             }
@@ -718,12 +819,19 @@ async fn api_stream_stats(State(state): State<AppState>, headers: HeaderMap) -> 
     #[cfg(windows)]
     if let Some(s) = state.media_rtc.streamer().await {
         let mut st = serde_json::to_value(s.stats()).unwrap_or_default();
+        let (max_rtt, worst_loss) = state.media_rtc.peer_net_summary();
         st["viewers"] = serde_json::json!(state.media_rtc.peer_count());
         st["viewerNames"] = serde_json::json!(state.media_rtc.peer_names());
+        st["effectiveBitrateBps"] = serde_json::json!(state.media_rtc.effective_bitrate_bps());
+        st["maxRttMs"] = serde_json::json!(max_rtt);
+        st["worstLossPct"] = serde_json::json!((worst_loss * 100.0 * 10.0).round() / 10.0);
         if let Some(entry) = state.hub.rooms.iter().next() {
             let r = entry.value();
             st["directViewers"] = serde_json::json!(r.direct_host_viewer_count());
             st["swarmViewers"] = serde_json::json!(r.swarm_viewer_count());
+            st["relayViewers"] = serde_json::json!(r.relay_viewer_count());
+            st["maxDirectViewers"] = serde_json::json!(r.max_direct_viewers);
+            st["maxRelayViewers"] = serde_json::json!(r.max_relay_viewers);
         }
         return Json(st).into_response();
     }
@@ -741,6 +849,8 @@ async fn api_stream_config(
     #[cfg(windows)]
     if let Some(s) = state.media_rtc.streamer().await {
         s.update_config(req.width, req.height, req.fps, req.bitrate_bps);
+        let (_, _, _, b) = s.config_snapshot();
+        state.media_rtc.set_host_max_bitrate_bps(b);
         return Json(serde_json::json!({ "ok": true, "stats": s.stats() })).into_response();
     }
     let _ = req;
@@ -766,8 +876,14 @@ async fn api_audio_start(
         return unauthorized();
     }
     let audio = state.audio.clone();
+    let opus = state.opus.clone();
     match tokio::task::spawn_blocking(move || audio.start(req.target)).await {
-        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Ok(status)) => {
+            if status.running {
+                opus.ensure_started(state.audio.clone());
+            }
+            Json(status).into_response()
+        },
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
@@ -777,6 +893,7 @@ async fn api_audio_stop(State(state): State<AppState>, headers: HeaderMap) -> Re
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
+    state.opus.stop();
     state.audio.stop();
     Json(state.audio.status()).into_response()
 }
@@ -899,6 +1016,22 @@ async fn api_room_create(
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
+    let turn_cfg = req
+        .turn_url
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|url| TurnConfig {
+            url: url.clone(),
+            username: req.turn_username.clone().unwrap_or_default(),
+            credential: req.turn_credential.clone().unwrap_or_default(),
+            rest_secret: req.turn_rest_secret.clone().filter(|s| !s.trim().is_empty()),
+            force_relay: req.force_turn_relay.unwrap_or(false),
+        });
+    state.media_rtc.set_turn_config(turn_cfg).await;
+    if let Some(b) = req.stream_bitrate_bps {
+        state.media_rtc.set_host_max_bitrate_bps(b);
+    }
+
     let prefer_tunnel = req.prefer_tunnel.unwrap_or(true);
     let mut public_url = state.tunnel.state().public_url;
     if prefer_tunnel && public_url.is_none() {
@@ -919,7 +1052,9 @@ async fn api_room_close(State(state): State<AppState>, headers: HeaderMap) -> Re
         return unauthorized();
     }
     state.media_rtc.stop_streamer().await;
+    state.media_rtc.set_turn_config(None).await;
     state.hub.close_all("El host ha cerrado la transmisión.");
+    state.opus.stop();
     state.audio.stop();
     state.tunnel.stop().await;
     Json(serde_json::json!({ "ok": true })).into_response()

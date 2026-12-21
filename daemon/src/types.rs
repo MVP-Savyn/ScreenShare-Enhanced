@@ -88,6 +88,26 @@ pub struct RoomCreateRequest {
     pub profile: Option<String>,
     pub source_title: Option<String>,
     pub prefer_tunnel: Option<bool>,
+    pub stream_bitrate_bps: Option<u32>,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
+    pub max_fps: Option<u32>,
+    /// Optional host upload budget in Mbps (0 or None = auto).
+    pub upload_budget_mbps: Option<u32>,
+    /// Optional hard cap on direct host WebRTC viewers (default 3).
+    pub max_direct_viewers: Option<usize>,
+    /// Optional cap on simultaneous HTTPS/WSS Relay viewers (default 2).
+    pub max_relay_viewers: Option<usize>,
+    /// Optional self-hosted watch base URL (e.g. `https://stream.example.com`).
+    pub custom_watch_base_url: Option<String>,
+    /// Optional self-hosted TURN configuration (applied across str0m, Electron, and viewer HTML).
+    pub turn_url: Option<String>,
+    pub turn_username: Option<String>,
+    pub turn_credential: Option<String>,
+    /// Optional coturn REST `static-auth-secret` for ephemeral HMAC-SHA1 credentials.
+    pub turn_rest_secret: Option<String>,
+    /// When true, omits host/srflx candidates and forces TURN relay (hides host IP).
+    pub force_turn_relay: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +116,7 @@ pub struct RoomInfo {
     pub room_id: String,
     pub join_token: String,
     pub host_token: String,
+    pub preview_token: String,
     pub host_name: String,
     pub profile: String,
     pub source_title: String,
