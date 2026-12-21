@@ -53,6 +53,7 @@ fn unauthorized() -> Response {
 pub fn build_public_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(serde_json::json!({ "ok": true, "service": "screenshare-enhanced" })) }))
+        .route("/api/room-alive", get(api_room_alive))
         .route("/", get(watch_page_handler))
         .route("/watch", get(watch_page_handler))
         .route("/preview.jpg", get(preview_image_handler))
@@ -95,6 +96,18 @@ fn escape_html_attr(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+async fn api_room_alive(
+    State(state): State<AppState>,
+    Query(q): Query<WatchQuery>,
+) -> Response {
+    let (Some(room_id), Some(token)) = (q.room.as_deref(), q.token.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "alive": false }))).into_response();
+    };
+    let alive = state.hub.validate_join(room_id, token, "viewer").is_some();
+    let status = if alive { StatusCode::OK } else { StatusCode::NOT_FOUND };
+    (status, Json(serde_json::json!({ "alive": alive }))).into_response()
 }
 
 async fn watch_page_handler(
@@ -388,56 +401,142 @@ async fn handle_signaling_socket(
                             }
                             Some("relay-start") => {
                                 if relay_task.is_none() {
+                                    let reason = val.get("reason").and_then(|v| v.as_str()).unwrap_or("auto");
                                     #[cfg(windows)]
                                     if let Some(streamer) = state.media_rtc.streamer().await {
                                         // Stop unused UDP peer & free direct host slot while keeping viewer counted!
                                         room.mark_peer_relay_mode(&peer_id);
-                                        state.media_rtc.mark_peer_relay(&peer_id, room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string()));
+                                        let vname = room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
+                                        state.media_rtc.mark_peer_relay(&peer_id, vname.clone());
                                         let mut vrx = streamer.subscribe();
                                         let rtx = relay_tx.clone();
                                         let pid = peer_id.clone();
                                         let room_clone = room.clone();
                                         streamer.request_keyframe();
+                                        let init_stats = streamer.stats();
+                                        tracing::info!(
+                                            "[relay] Viewer {pid} ({vname}) switched to HTTPS/WSS H.264 relay (reason={reason}) | host_adapter='{}' encoder='{}' hw={} running={} target_fps={} enc_fps={} pkts={} kf={} last_err={:?}",
+                                            init_stats.adapter,
+                                            init_stats.encoder,
+                                            init_stats.hardware,
+                                            init_stats.running,
+                                            init_stats.target_fps,
+                                            init_stats.encoded_fps,
+                                            init_stats.packets_sent,
+                                            init_stats.keyframes,
+                                            init_stats.last_error
+                                        );
                                         room_clone.send_to(
                                             &pid,
-                                            serde_json::json!({ "type": "relay-ready", "codec": "H264" }).to_string(),
+                                            serde_json::json!({ "type": "relay-ready", "codec": "H264", "host": init_stats }).to_string(),
                                         );
-                                        tracing::info!("[relay] Viewer {pid} switched to HTTPS/WSS H.264 WebCodecs relay");
                                         relay_task = Some(tokio::spawn(async move {
                                             let mut waited_kf = false;
+                                            let mut sent_pkts = 0u64;
+                                            let mut sent_kf = 0u64;
+                                            let mut sent_bytes = 0u64;
+                                            let mut dropped = 0u64;
+                                            let mut lagged = 0u64;
+                                            let started = std::time::Instant::now();
+                                            let mut last_diag = std::time::Instant::now();
+                                            let mut warned_no_kf = false;
                                             loop {
-                                                let pkt = match vrx.recv().await {
-                                                    Ok(p) => p,
-                                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                let recv_res = tokio::time::timeout(
+                                                    std::time::Duration::from_secs(2),
+                                                    vrx.recv(),
+                                                ).await;
+                                                match recv_res {
+                                                    Ok(Ok(pkt)) => {
+                                                        if !waited_kf {
+                                                            if !pkt.is_keyframe {
+                                                                streamer.request_keyframe();
+                                                                continue;
+                                                            }
+                                                            waited_kf = true;
+                                                            tracing::info!(
+                                                                "[relay] Viewer {pid}: first IDR keyframe sent ({} B, pts={})",
+                                                                pkt.data.len(),
+                                                                pkt.pts_us
+                                                            );
+                                                        }
+                                                        let pkt_len = pkt.data.len() as u64;
+                                                        let is_kf = pkt.is_keyframe;
+                                                        let mut frame_buf = Vec::with_capacity(9 + pkt.data.len());
+                                                        frame_buf.push(if is_kf { 1u8 } else { 0u8 });
+                                                        frame_buf.extend_from_slice(&pkt.pts_us.to_le_bytes());
+                                                        frame_buf.extend_from_slice(&pkt.data);
+                                                        match rtx.try_send(frame_buf) {
+                                                            Ok(()) => {
+                                                                sent_pkts += 1;
+                                                                sent_bytes += pkt_len;
+                                                                if is_kf { sent_kf += 1; }
+                                                            }
+                                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                                dropped += 1;
+                                                                waited_kf = false;
+                                                                streamer.request_keyframe();
+                                                            }
+                                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                                        }
+                                                    }
+                                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                                                        lagged += n;
                                                         waited_kf = false;
                                                         streamer.request_keyframe();
-                                                        continue;
                                                     }
-                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                                };
-                                                if !waited_kf {
-                                                    if !pkt.is_keyframe {
+                                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                                                        tracing::warn!("[relay] Viewer {pid}: streamer broadcast channel closed");
+                                                        break;
+                                                    }
+                                                    Err(_) => {
+                                                        // Timeout waiting for packet — still emit diagnostics!
                                                         streamer.request_keyframe();
-                                                        continue;
                                                     }
-                                                    waited_kf = true;
                                                 }
-                                                let mut frame_buf = Vec::with_capacity(9 + pkt.data.len());
-                                                frame_buf.push(if pkt.is_keyframe { 1u8 } else { 0u8 });
-                                                frame_buf.extend_from_slice(&pkt.pts_us.to_le_bytes());
-                                                frame_buf.extend_from_slice(&pkt.data);
-                                                match rtx.try_send(frame_buf) {
-                                                    Ok(()) => {}
-                                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                                        // Drop frame & resync at next IDR to prevent tunnel backpressure latency!
-                                                        waited_kf = false;
-                                                        streamer.request_keyframe();
+                                                if last_diag.elapsed().as_secs() >= 2 {
+                                                    let hs = streamer.stats();
+                                                    if sent_pkts == 0 && !warned_no_kf && started.elapsed().as_secs() >= 2 {
+                                                        warned_no_kf = true;
+                                                        tracing::warn!(
+                                                            "[relay] Viewer {pid}: 0 packets sent after {}s! host_running={} enc='{}' hw={} host_pkts={} host_kf={} host_fps={} last_err={:?}",
+                                                            started.elapsed().as_secs(),
+                                                            hs.running, hs.encoder, hs.hardware, hs.packets_sent, hs.keyframes, hs.encoded_fps, hs.last_error
+                                                        );
                                                     }
-                                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                                    room_clone.send_to(
+                                                        &pid,
+                                                        serde_json::json!({
+                                                            "type": "relay-diag",
+                                                            "host": hs,
+                                                            "relay": {
+                                                                "sentPkts": sent_pkts,
+                                                                "sentKf": sent_kf,
+                                                                "sentBytes": sent_bytes,
+                                                                "dropped": dropped,
+                                                                "lagged": lagged,
+                                                                "waitingKf": !waited_kf,
+                                                                "uptimeSec": started.elapsed().as_secs()
+                                                            }
+                                                        }).to_string(),
+                                                    );
+                                                    last_diag = std::time::Instant::now();
                                                 }
                                             }
+                                            tracing::info!(
+                                                "[relay] Viewer {pid} relay loop ended (sent_pkts={sent_pkts} sent_kf={sent_kf} dropped={dropped} lagged={lagged})"
+                                            );
                                         }));
                                         continue;
+                                    } else {
+                                        tracing::warn!("[relay] Viewer {peer_id} requested relay-start (reason={reason}), but native GPU streamer is NOT active!");
+                                        room.send_to(
+                                            &peer_id,
+                                            serde_json::json!({
+                                                "type": "relay-diag",
+                                                "host": { "running": false, "lastError": "native_streamer_inactive" },
+                                                "relay": { "sentPkts": 0, "sentKf": 0, "waitingKf": true }
+                                            }).to_string(),
+                                        );
                                     }
                                     continue;
                                 }

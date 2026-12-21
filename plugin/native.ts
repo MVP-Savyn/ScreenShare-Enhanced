@@ -25,6 +25,45 @@ let daemonHandle: DaemonHandle | null = null;
 let daemonStartPromise: Promise<DaemonSessionInfo> | null = null;
 let pipWindow: BrowserWindow | null = null;
 
+function resolveDiagnosticLogPath(): string {
+    const home = app.getPath("home");
+    let base: string;
+    if (process.platform === "win32") {
+        base = path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "ScreenShareEnhanced");
+    } else if (process.platform === "darwin") {
+        base = path.join(home, "Library", "Application Support", "ScreenShareEnhanced");
+    } else {
+        base = path.join(process.env.XDG_DATA_HOME || path.join(home, ".local", "share"), "ScreenShareEnhanced");
+    }
+    return path.join(base, "logs", "screenshare.log");
+}
+
+function writeLogLine(tag: string, line: string): void {
+    const cleaned = String(line || "").trim();
+    if (!cleaned) return;
+    try {
+        const logPath = resolveDiagnosticLogPath();
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        try {
+            const st = fs.statSync(logPath);
+            if (st.size > 2 * 1024 * 1024) {
+                fs.renameSync(logPath, `${logPath}.old`);
+            }
+        } catch {}
+        const ts = new Date().toISOString();
+        fs.appendFileSync(logPath, `[${ts}] [${tag}] ${cleaned}\n`, "utf8");
+    } catch {}
+}
+
+export async function getDiagnosticLogPath(_ev: IpcMainInvokeEvent): Promise<{ path: string }> {
+    return { path: resolveDiagnosticLogPath() };
+}
+
+export async function appendDiagnosticLog(_ev: IpcMainInvokeEvent, line: string): Promise<{ ok: boolean }> {
+    writeLogLine("UI", line);
+    return { ok: true };
+}
+
 function resolveDaemonBinary(): string | null {
     const exe = process.platform === "win32" ? "screenshare-daemon.exe" : "screenshare-daemon";
     const home = app.getPath("home");
@@ -93,20 +132,31 @@ async function ensureDaemon(): Promise<DaemonSessionInfo> {
 
         const readyInfo = await new Promise<DaemonSessionInfo>((resolve, reject) => {
             let stdoutBuf = "";
+            let stderrBuf = "";
             let settled = false;
+            writeLogLine("DAEMON", `Starting ${bin} (pid_parent=${process.pid})`);
             const timer = setTimeout(() => {
                 if (!settled) {
                     settled = true;
+                    writeLogLine("DAEMON", "Startup timeout (10s)");
                     try { child.kill(); } catch {}
                     reject(new Error("Tiempo de espera agotado iniciando screenshare-daemon."));
                 }
             }, 10_000);
+
+            child.stderr?.on("data", chunk => {
+                stderrBuf += String(chunk);
+                const lines = stderrBuf.split(/\r?\n/);
+                stderrBuf = lines.pop() || "";
+                for (const ln of lines) writeLogLine("DAEMON", ln);
+            });
 
             child.stdout?.on("data", chunk => {
                 stdoutBuf += String(chunk);
                 const nl = stdoutBuf.indexOf("\n");
                 if (nl >= 0 && !settled) {
                     const line = stdoutBuf.slice(0, nl).trim();
+                    writeLogLine("DAEMON-OUT", line);
                     try {
                         const parsed = JSON.parse(line);
                         if (parsed && parsed.ready && parsed.controlPort && parsed.mediaPort) {
@@ -125,6 +175,7 @@ async function ensureDaemon(): Promise<DaemonSessionInfo> {
             });
 
             child.once("error", err => {
+                writeLogLine("DAEMON", `Spawn error: ${err.message}`);
                 if (!settled) {
                     settled = true;
                     clearTimeout(timer);
@@ -133,6 +184,7 @@ async function ensureDaemon(): Promise<DaemonSessionInfo> {
             });
 
             child.once("exit", code => {
+                writeLogLine("DAEMON", `Exited with code=${code}`);
                 daemonHandle = null;
                 if (!settled) {
                     settled = true;

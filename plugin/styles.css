@@ -1190,97 +1190,31 @@
     display: none !important;
 }
 
-/* === In-Call Embedded Stream Viewer (opens inside the Discord call grid like a native stream) === */
+/* === In-Tile Embedded Stream Viewer (plays right over the friend's call card, zero button clutter!) === */
 .sse-incall-viewer {
     position: absolute;
     inset: 0;
-    z-index: 40;
-    display: flex;
-    flex-direction: column;
-    background: #06070a;
+    z-index: 25;
+    background: #000;
     border-radius: inherit;
     overflow: hidden;
-    box-shadow: inset 0 0 0 1px rgba(245, 197, 66, 0.28);
-    font-family: var(--font-primary, "gg sans", system-ui, -apple-system, sans-serif);
+    box-shadow: inset 0 0 0 2px rgba(245, 197, 66, 0.72);
 }
 
 .sse-incall-viewer.floating {
     position: fixed;
-    inset: 42px 24px 24px 24px;
+    right: 22px;
+    bottom: 22px;
+    width: min(560px, calc(100vw - 44px));
+    aspect-ratio: 16 / 9;
     z-index: 9995;
-    border-radius: 14px;
-    border: 1px solid rgba(245, 197, 66, 0.35);
-    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.85);
-}
-
-.sse-incall-header {
-    height: 38px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 0 10px 0 12px;
-    background: rgba(10, 11, 16, 0.96);
-    border-bottom: 1px solid rgba(245, 197, 66, 0.22);
-    user-select: none;
-}
-
-.sse-incall-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    color: #f2f4f8;
-    font-size: 12.5px;
-    font-weight: 700;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.sse-incall-title span:last-child {
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.sse-incall-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
-.sse-incall-btn {
-    height: 26px;
-    padding: 0 9px;
-    border: none;
-    border-radius: 6px;
-    background: rgba(255, 255, 255, 0.08);
-    color: #e6e8ee;
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    transition: background 0.12s ease, color 0.12s ease;
-}
-
-.sse-incall-btn:hover {
-    background: rgba(245, 197, 66, 0.88);
-    color: #161105;
-}
-
-.sse-incall-btn.close:hover {
-    background: #da373c;
-    color: #ffffff;
+    border-radius: 12px;
+    box-shadow: 0 24px 68px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(245, 197, 66, 0.45);
 }
 
 .sse-incall-iframe {
     width: 100%;
-    flex: 1 1 auto;
-    min-height: 0;
+    height: 100%;
     border: none;
     background: #000;
     display: block;

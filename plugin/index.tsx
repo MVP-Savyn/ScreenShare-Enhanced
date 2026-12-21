@@ -1535,6 +1535,7 @@ async function startShareFlow(
                     fps: profile.fps,
                     bitrateBps: profile.maxBitrateBps
                 }).catch((err: any) => {
+                    logDiag(`startNativeStream failed: ${err?.message || err}`);
                     console.warn("[ScreenShareEnhanced] Motor GPU nativo no disponible, usando fallback Electron:", err);
                     return null;
                 })
@@ -1547,6 +1548,7 @@ async function startShareFlow(
         gpuRes = nativeAttempt;
         blurredThumb = blurred;
     } catch (err: any) {
+        logDiag(`startEnhancedShare error: ${err?.message || err}`);
         if (startSeq === mySeq && activeShare === pendingState) {
             await stopActiveShare();
         }
@@ -1561,6 +1563,12 @@ async function startShareFlow(
 
     const { room, daemon } = roomResult;
     const startedNativeGpu = Boolean(gpuRes?.ok);
+    logDiag(
+        `stream started: nativeGpu=${startedNativeGpu} kind=${source?.kind || "device"} title="${shareTitle}" ` +
+        `res=${profile.width}x${profile.height}@${profile.fps} br=${profile.maxBitrateBps} ` +
+        `enc=${gpuRes?.stats?.encoder || "none"} hw=${gpuRes?.stats?.hardware ?? "?"} adapter="${gpuRes?.stats?.adapter || "?"}" ` +
+        `watchUrl=${String(room?.watchUrl || "").split("?")[0]}`
+    );
 
     if (startedNativeGpu) {
         if (blurredThumb) {
@@ -2189,7 +2197,25 @@ function buildPreviewUrlFromWatch(watchUrl: string): string | null {
 }
 
 let inCallViewerRoot: HTMLElement | null = null;
+let inCallViewerUrl: string | null = null;
 let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
+let liveCheckTimer: number | null = null;
+
+interface LiveCacheEntry {
+    alive: boolean;
+    checkedAt: number;
+    pending: boolean;
+}
+const roomLiveCache = new Map<string, LiveCacheEntry>();
+
+function logDiag(msg: string): void {
+    try {
+        const native = getNative();
+        if (typeof native?.appendDiagnosticLog === "function") {
+            void native.appendDiagnosticLog(msg).catch(() => {});
+        }
+    } catch {}
+}
 
 function isBadTunnelHost(url: string): boolean {
     try {
@@ -2198,6 +2224,67 @@ function isBadTunnelHost(url: string): boolean {
     } catch {
         return false;
     }
+}
+
+function checkRoomAlive(watchUrl: string): boolean {
+    if (isBadTunnelHost(watchUrl)) return false;
+    const now = Date.now();
+    const entry = roomLiveCache.get(watchUrl);
+    const ttl = entry?.alive ? 8_000 : 12_000;
+    if (entry && (entry.pending || now - entry.checkedAt < ttl)) {
+        return entry.alive;
+    }
+
+    const next: LiveCacheEntry = { alive: entry?.alive ?? false, checkedAt: now, pending: true };
+    roomLiveCache.set(watchUrl, next);
+
+    void (async () => {
+        let alive = false;
+        try {
+            const u = new URL(watchUrl);
+            const room = u.searchParams.get("room") || "";
+            const token = u.searchParams.get("token") || "";
+            if (room && token) {
+                const ctrl = new AbortController();
+                const t = window.setTimeout(() => ctrl.abort(), 3_500);
+                try {
+                    const res = await fetch(
+                        `${u.origin}/api/room-alive?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                        { method: "GET", cache: "no-store", signal: ctrl.signal }
+                    );
+                    if (res.ok) {
+                        const json = await res.json().catch(() => null);
+                        alive = json?.alive === true;
+                    } else if (res.status === 404) {
+                        // Compatibility fallback for older v1.1.3 daemons without /api/room-alive
+                        const text = await res.text().catch(() => "");
+                        if (!text.includes('"alive"')) {
+                            const prev = await fetch(
+                                `${u.origin}/preview.jpg?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`,
+                                { method: "GET", cache: "no-store", signal: ctrl.signal }
+                            );
+                            alive = prev.ok;
+                        }
+                    }
+                } finally {
+                    window.clearTimeout(t);
+                }
+            }
+        } catch {
+            alive = false;
+        }
+        const prevAlive = roomLiveCache.get(watchUrl)?.alive;
+        roomLiveCache.set(watchUrl, { alive, checkedAt: Date.now(), pending: false });
+        if (prevAlive !== alive) {
+            logDiag(`room-alive changed: alive=${alive} url=${watchUrl.split("?")[0]}`);
+            if (!alive && inCallViewerUrl === watchUrl) {
+                closeInCallViewer();
+            }
+            scheduleDomSync();
+        }
+    })();
+
+    return next.alive;
 }
 
 function closeInCallViewer() {
@@ -2211,6 +2298,7 @@ function closeInCallViewer() {
         inCallViewerRoot.remove();
         inCallViewerRoot = null;
     }
+    inCallViewerUrl = null;
 }
 
 function buildEmbedWatchUrl(rawUrl: string): string {
@@ -2227,7 +2315,12 @@ function buildEmbedWatchUrl(rawUrl: string): string {
     }
 }
 
-function openInCallViewer(watchUrl: string, hostName?: string, requiredChannelId?: string | null) {
+function openInCallViewer(
+    watchUrl: string,
+    hostName?: string,
+    requiredChannelId?: string | null,
+    anchorTile?: HTMLElement | null
+) {
     if (isBadTunnelHost(watchUrl)) {
         showToast("Enlace inválido (api.trycloudflare.com). Dile al host que actualice ScreenShare Enhanced y reinicie la transmisión.");
         return;
@@ -2254,69 +2347,30 @@ function openInCallViewer(watchUrl: string, hostName?: string, requiredChannelId
         } catch {}
     }
 
-    closeInCallViewer();
+    // Toggle off if clicking the same active viewer
+    if (inCallViewerUrl === watchUrl && inCallViewerRoot) {
+        closeInCallViewer();
+        return;
+    }
 
-    const callEl = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'))
-        .find(el => {
-            const r = el.getBoundingClientRect();
-            return r.width >= 200 && r.height >= 140;
-        });
+    closeInCallViewer();
+    logDiag(`openInCallViewer host=${hostName || "?"} hasTile=${Boolean(anchorTile)} url=${watchUrl.split("?")[0]}`);
+
+    // Prefer mounting right inside the friend's participant tile (never blocks the whole call!)
+    let targetTile: HTMLElement | null = anchorTile || null;
+    if (!targetTile && hostName) {
+        const callEl = Array.from(document.querySelectorAll<HTMLElement>('[class*="callContainer_"]'))
+            .find(el => {
+                const r = el.getBoundingClientRect();
+                return r.width >= 200 && r.height >= 140;
+            });
+        if (callEl) targetTile = findParticipantTile(callEl, "", hostName);
+    }
 
     const viewer = document.createElement("div");
-    viewer.className = callEl ? "sse-incall-viewer" : "sse-incall-viewer floating";
-
-    const header = document.createElement("div");
-    header.className = "sse-incall-header";
-    header.ondblclick = () => closeInCallViewer();
-
-    const title = document.createElement("div");
-    title.className = "sse-incall-title";
-    const labelText = hostName ? `Directo de ${hostName}` : "Transmisión en directo";
-    title.innerHTML = `<span class="sse-tile-live-dot"></span><span></span>`;
-    const spanEl = title.querySelector("span:last-child");
-    if (spanEl) spanEl.textContent = labelText;
-
-    const actions = document.createElement("div");
-    actions.className = "sse-incall-actions";
-
-    const backBtn = document.createElement("button");
-    backBtn.type = "button";
-    backBtn.className = "sse-incall-btn";
-    backBtn.textContent = "← Llamada";
-    backBtn.onclick = () => closeInCallViewer();
-
-    const popoutBtn = document.createElement("button");
-    popoutBtn.type = "button";
-    popoutBtn.className = "sse-incall-btn";
-    popoutBtn.title = "Abrir en navegador externo";
-    popoutBtn.textContent = "↗ Navegador";
-    popoutBtn.onclick = () => {
-        const native = getNative();
-        if (native?.openExternalUrl) void native.openExternalUrl(watchUrl);
-        else {
-            try { window.open(watchUrl, "_blank", "noopener,noreferrer"); } catch {}
-        }
-    };
-
-    const fsBtn = document.createElement("button");
-    fsBtn.type = "button";
-    fsBtn.className = "sse-incall-btn";
-    fsBtn.title = "Pantalla completa";
-    fsBtn.textContent = "⛶";
-    fsBtn.onclick = () => {
-        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-        else void viewer.requestFullscreen?.().catch(() => {});
-    };
-
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "sse-incall-btn close";
-    closeBtn.title = "Cerrar visor (Esc)";
-    closeBtn.textContent = "✕";
-    closeBtn.onclick = () => closeInCallViewer();
-
-    actions.append(backBtn, popoutBtn, fsBtn, closeBtn);
-    header.append(title, actions);
+    viewer.className = targetTile ? "sse-incall-viewer" : "sse-incall-viewer floating";
+    viewer.title = "Doble clic o Esc para cerrar";
+    viewer.ondblclick = () => closeInCallViewer();
 
     const iframe = document.createElement("iframe");
     iframe.className = "sse-incall-iframe";
@@ -2324,17 +2378,18 @@ function openInCallViewer(watchUrl: string, hostName?: string, requiredChannelId
     iframe.setAttribute("allow", "autoplay; fullscreen; display-capture; microphone");
     iframe.setAttribute("referrerpolicy", "no-referrer");
 
-    viewer.append(header, iframe);
+    viewer.appendChild(iframe);
 
-    if (callEl) {
-        if (window.getComputedStyle(callEl).position === "static") {
-            callEl.style.position = "relative";
+    if (targetTile) {
+        if (window.getComputedStyle(targetTile).position === "static") {
+            targetTile.style.position = "relative";
         }
-        callEl.appendChild(viewer);
+        targetTile.appendChild(viewer);
     } else {
         document.body.appendChild(viewer);
     }
     inCallViewerRoot = viewer;
+    inCallViewerUrl = watchUrl;
 
     inCallViewerKeyHandler = ev => {
         if (ev.key === "Escape") {
@@ -2582,22 +2637,27 @@ function discoverActiveShares(): DiscoveredShare[] {
                 : Array.isArray(collection?._array)
                     ? collection._array
                     : [];
-            // Scan newest first; keep latest invite per author within the last 6 hours
-            const cutoff = Date.now() - 6 * 3600 * 1000;
+            // Scan newest first; check latest invite per author within last 2h AND verify it is actually live!
+            const cutoff = Date.now() - 2 * 3600 * 1000;
+            const seenAuthors = new Set<string>();
             for (let i = arr.length - 1; i >= 0; i--) {
                 const m = arr[i];
                 const authorId = String(m?.author?.id || "");
-                if (!authorId || out.has(authorId)) continue;
+                if (!authorId || out.has(authorId) || seenAuthors.has(authorId)) continue;
                 const ts = m?.timestamp ? new Date(m.timestamp).getTime() : Date.now();
                 if (ts < cutoff) break;
                 const match = String(m?.content || "").match(SSE_WATCH_URL_RE);
                 if (match) {
-                    out.set(authorId, {
-                        userId: authorId,
-                        name: m?.author?.globalName || m?.author?.username || "Usuario",
-                        watchUrl: match[0],
-                        isSelf: authorId === myId
-                    });
+                    seenAuthors.add(authorId);
+                    const url = match[0];
+                    if (checkRoomAlive(url)) {
+                        out.set(authorId, {
+                            userId: authorId,
+                            name: m?.author?.globalName || m?.author?.username || "Usuario",
+                            watchUrl: url,
+                            isSelf: authorId === myId
+                        });
+                    }
                 }
             }
         }
@@ -2659,7 +2719,7 @@ function syncCallTileShareWidgets() {
                 e.preventDefault();
                 e.stopPropagation();
                 const voiceId = getCommonStore("SelectedChannelStore")?.getVoiceChannelId?.() || null;
-                openInCallViewer(share.watchUrl, share.name, voiceId);
+                openInCallViewer(share.watchUrl, share.name, voiceId, tile);
             };
             overlay.appendChild(joinBtn);
         }
@@ -2687,6 +2747,14 @@ export default definePlugin({
         injectVoiceCallBarButton();
         domObserver = new MutationObserver(scheduleDomSync);
         domObserver.observe(document.body, { childList: true, subtree: true });
+        if (liveCheckTimer === null) {
+            liveCheckTimer = window.setInterval(() => {
+                if (document.querySelector('[class*="callContainer_"]')) {
+                    syncCallTileShareWidgets();
+                }
+            }, 10_000);
+        }
+        logDiag("Plugin started");
         console.log("[ScreenShareEnhanced] Botón dorado Enhanced activo.");
     },
 
@@ -2694,6 +2762,10 @@ export default definePlugin({
         if (domObserver) {
             domObserver.disconnect();
             domObserver = null;
+        }
+        if (liveCheckTimer !== null) {
+            window.clearInterval(liveCheckTimer);
+            liveCheckTimer = null;
         }
         if (domSyncTimer !== null) {
             window.clearTimeout(domSyncTimer);
