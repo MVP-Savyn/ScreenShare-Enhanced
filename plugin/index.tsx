@@ -1449,7 +1449,8 @@ async function stopActiveShare(): Promise<void> {
 async function startShareFlow(
     source: NativeCaptureSource | null,
     deviceId?: string,
-    deviceLabel?: string
+    deviceLabel?: string,
+    skipNativeGpu = false
 ): Promise<void> {
     const native = getNative();
     if (!native) {
@@ -1512,7 +1513,7 @@ async function startShareFlow(
     const nativeHandle = source
         ? (source.hwnd || Number(String(source.id || "").match(/^(?:screen|window):(\d+)/)?.[1] || 0))
         : 0;
-    const canTryNative = Boolean(!deviceId && source && nativeHandle > 0 && typeof native.startNativeStream === "function");
+    const canTryNative = Boolean(!skipNativeGpu && !deviceId && source && nativeHandle > 0 && typeof native.startNativeStream === "function");
 
     // Run room+tunnel creation, native GPU engine startup, and thumbnail blur IN PARALLEL to slash startup latency!
     let roomResult: { room: RoomInfo; daemon: any };
@@ -1600,6 +1601,7 @@ async function startShareFlow(
         };
 
         let statsTick = 0;
+        let triggeredZeroFrameFallback = false;
         pendingState.nativeStatsTimer = window.setInterval(async () => {
             if (activeShare !== pendingState) return;
             try {
@@ -1613,6 +1615,22 @@ async function startShareFlow(
                             `mbps=${st.mbps ?? 0} pkts=${st.packetsSent ?? 0} kf=${st.keyframes ?? 0} viewers=${st.viewers ?? 0} ` +
                             `err=${st.lastError || "none"}`
                         );
+                    }
+                    if (
+                        !triggeredZeroFrameFallback &&
+                        typeof st.lastError === "string" &&
+                        st.lastError.startsWith("WGC_ZERO_FRAMES") &&
+                        Number(st.packetsSent || 0) === 0
+                    ) {
+                        triggeredZeroFrameFallback = true;
+                        logDiag("Auto-fallback: WGC produced 0 frames in 4s; stopping native stream and falling back to Electron WebRTC");
+                        showToast("La captura GPU no recibió frames (juego/fullscreen protegido); cambiando a modo compatible automáticamente…");
+                        const fallbackSource = source;
+                        const fallbackDeviceId = deviceId;
+                        const fallbackDeviceLabel = deviceLabel;
+                        await stopActiveShare();
+                        void startShareFlow(fallbackSource, fallbackDeviceId, fallbackDeviceLabel, true);
+                        return;
                     }
                     pendingState.stats = {
                         codec: "H264",

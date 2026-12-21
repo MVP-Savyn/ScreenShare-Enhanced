@@ -41,6 +41,7 @@
       <a href="#doc-pipeline" class="docs-side-link">Pipeline GPU Nativo</a>
       <a href="#doc-modos" class="docs-side-link">P2P, Swarm y Relay</a>
       <a href="#doc-seguridad" class="docs-side-link">Seguridad y Privacidad</a>
+      <a href="#doc-firmas" class="docs-side-link">SmartScreen, Gatekeeper y SHA-256</a>
       <a href="#doc-red" class="docs-side-link">Diagnóstico de Red / NAT</a>
       <a href="#doc-compilar" class="docs-side-link">Compilar desde Fuente</a>
     </aside>
@@ -148,8 +149,32 @@
         </ul>
       </section>
 
+      <section class="docs-card" id="doc-firmas">
+        <h2>5. SmartScreen, Gatekeeper y Checksums SHA-256</h2>
+        <p>Cada release incluye <code>SHA256SUMS.txt</code> generado en GitHub Actions para verificar la integridad de los binarios.</p>
+        <h3>Windows (SmartScreen / Firewall)</h3>
+        <ul>
+          <li>Si aparece <em>Windows protegió su PC</em>: pulsa <strong>Más información → Ejecutar de todas formas</strong>.</li>
+          <li>Si cancelaste por error el aviso del Firewall, abre el selector de ScreenShare Enhanced y pulsa <strong>Permitir P2P</strong> (solicita elevación estándar UAC).</li>
+          <li>Verificar hash: <code>Get-FileHash ScreenShareEnhanced-win-x64.zip -Algorithm SHA256</code>.</li>
+        </ul>
+        <h3>macOS (Gatekeeper + Permiso de pantalla)</h3>
+        <ul>
+          <li>El binario Universal (<code>arm64 + x86_64</code>) va firmado ad-hoc en CI. Si Gatekeeper bloquea la descarga de navegador, quita el atributo de cuarentena una sola vez:</li>
+        </ul>
+        <pre><code>xattr -dr com.apple.quarantine "$HOME/Library/Application Support/ScreenShareEnhanced"</code></pre>
+        <ul>
+          <li>Concede permiso en <em>Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla</em>.</li>
+          <li>Verificar hash: <code>shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code>.</li>
+        </ul>
+        <h3>Linux</h3>
+        <ul>
+          <li>Verificar hash: <code>sha256sum -c SHA256SUMS.txt --ignore-missing</code>.</li>
+        </ul>
+      </section>
+
       <section class="docs-card" id="doc-red">
-        <h2>5. Diagnóstico de Red, DNS y NAT</h2>
+        <h2>6. Diagnóstico de Red, DNS y NAT</h2>
         <p>En el visor web pulsa <strong>📊 Stats</strong> para ver los candidatos ICE reales:</p>
         <ul>
           <li><code>ICE loc: h: s: r:</code> — si <code>s:0</code> en tu lado, tu VPN o firewall corporativo bloquea UDP/STUN.</li>

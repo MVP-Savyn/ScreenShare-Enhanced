@@ -415,13 +415,15 @@ async fn handle_signaling_socket(
                                         let vname = room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
                                         state.media_rtc.mark_peer_relay(&peer_id, vname.clone());
                                         let mut vrx = streamer.subscribe();
+                                        let mut arx = state.audio.subscribe();
                                         let rtx = relay_tx.clone();
+                                        let rtx_audio = relay_tx.clone();
                                         let pid = peer_id.clone();
                                         let room_clone = room.clone();
                                         streamer.request_keyframe();
                                         let init_stats = streamer.stats();
                                         tracing::info!(
-                                            "[relay] Viewer {pid} ({vname}) switched to HTTPS/WSS H.264 relay (reason={reason}) | host_adapter='{}' encoder='{}' hw={} running={} target_fps={} enc_fps={} pkts={} kf={} last_err={:?}",
+                                            "[relay] Viewer {pid} ({vname}) switched to HTTPS/WSS H.264+Audio relay (reason={reason}) | host_adapter='{}' encoder='{}' hw={} running={} target_fps={} enc_fps={} pkts={} kf={} last_err={:?}",
                                             init_stats.adapter,
                                             init_stats.encoder,
                                             init_stats.hardware,
@@ -434,69 +436,85 @@ async fn handle_signaling_socket(
                                         );
                                         room_clone.send_to(
                                             &pid,
-                                            serde_json::json!({ "type": "relay-ready", "codec": "H264", "host": init_stats }).to_string(),
+                                            serde_json::json!({ "type": "relay-ready", "codec": "H264", "audio": "pcm-f32-48k", "host": init_stats }).to_string(),
                                         );
                                         relay_task = Some(tokio::spawn(async move {
                                             let mut waited_kf = false;
                                             let mut sent_pkts = 0u64;
                                             let mut sent_kf = 0u64;
                                             let mut sent_bytes = 0u64;
+                                            let mut sent_audio = 0u64;
                                             let mut dropped = 0u64;
                                             let mut lagged = 0u64;
                                             let started = std::time::Instant::now();
                                             let mut last_diag = std::time::Instant::now();
                                             let mut warned_no_kf = false;
                                             loop {
-                                                let recv_res = tokio::time::timeout(
-                                                    std::time::Duration::from_secs(2),
-                                                    vrx.recv(),
-                                                ).await;
-                                                match recv_res {
-                                                    Ok(Ok(pkt)) => {
-                                                        if !waited_kf {
-                                                            if !pkt.is_keyframe {
-                                                                streamer.request_keyframe();
-                                                                continue;
+                                                tokio::select! {
+                                                    a_res = arx.recv() => {
+                                                        if let Ok(chunk) = a_res {
+                                                            // Audio packet tag 0x02 + sampleRate u32 LE + channels u16 LE + f32 LE stereo PCM
+                                                            let mut abuf = Vec::with_capacity(7 + chunk.pcm_f32_le.len());
+                                                            abuf.push(0x02u8);
+                                                            abuf.extend_from_slice(&48_000u32.to_le_bytes());
+                                                            abuf.extend_from_slice(&2u16.to_le_bytes());
+                                                            abuf.extend_from_slice(&chunk.pcm_f32_le);
+                                                            if rtx_audio.try_send(abuf).is_ok() {
+                                                                sent_audio += 1;
                                                             }
-                                                            waited_kf = true;
-                                                            tracing::info!(
-                                                                "[relay] Viewer {pid}: first IDR keyframe sent ({} B, pts={})",
-                                                                pkt.data.len(),
-                                                                pkt.pts_us
-                                                            );
                                                         }
-                                                        let pkt_len = pkt.data.len() as u64;
-                                                        let is_kf = pkt.is_keyframe;
-                                                        let mut frame_buf = Vec::with_capacity(9 + pkt.data.len());
-                                                        frame_buf.push(if is_kf { 1u8 } else { 0u8 });
-                                                        frame_buf.extend_from_slice(&pkt.pts_us.to_le_bytes());
-                                                        frame_buf.extend_from_slice(&pkt.data);
-                                                        match rtx.try_send(frame_buf) {
-                                                            Ok(()) => {
-                                                                sent_pkts += 1;
-                                                                sent_bytes += pkt_len;
-                                                                if is_kf { sent_kf += 1; }
+                                                    }
+                                                    v_res = tokio::time::timeout(
+                                                        std::time::Duration::from_secs(2),
+                                                        vrx.recv(),
+                                                    ) => {
+                                                        match v_res {
+                                                            Ok(Ok(pkt)) => {
+                                                                if !waited_kf {
+                                                                    if !pkt.is_keyframe {
+                                                                        streamer.request_keyframe();
+                                                                        continue;
+                                                                    }
+                                                                    waited_kf = true;
+                                                                    tracing::info!(
+                                                                        "[relay] Viewer {pid}: first IDR keyframe sent ({} B, pts={})",
+                                                                        pkt.data.len(),
+                                                                        pkt.pts_us
+                                                                    );
+                                                                }
+                                                                let pkt_len = pkt.data.len() as u64;
+                                                                let is_kf = pkt.is_keyframe;
+                                                                let mut frame_buf = Vec::with_capacity(9 + pkt.data.len());
+                                                                frame_buf.push(if is_kf { 1u8 } else { 0u8 });
+                                                                frame_buf.extend_from_slice(&pkt.pts_us.to_le_bytes());
+                                                                frame_buf.extend_from_slice(&pkt.data);
+                                                                match rtx.try_send(frame_buf) {
+                                                                    Ok(()) => {
+                                                                        sent_pkts += 1;
+                                                                        sent_bytes += pkt_len;
+                                                                        if is_kf { sent_kf += 1; }
+                                                                    }
+                                                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                                                        dropped += 1;
+                                                                        waited_kf = false;
+                                                                        streamer.request_keyframe();
+                                                                    }
+                                                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                                                }
                                                             }
-                                                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                                                dropped += 1;
+                                                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                                                                lagged += n;
                                                                 waited_kf = false;
                                                                 streamer.request_keyframe();
                                                             }
-                                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                                                                tracing::warn!("[relay] Viewer {pid}: streamer broadcast channel closed");
+                                                                break;
+                                                            }
+                                                            Err(_) => {
+                                                                streamer.request_keyframe();
+                                                            }
                                                         }
-                                                    }
-                                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
-                                                        lagged += n;
-                                                        waited_kf = false;
-                                                        streamer.request_keyframe();
-                                                    }
-                                                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                                                        tracing::warn!("[relay] Viewer {pid}: streamer broadcast channel closed");
-                                                        break;
-                                                    }
-                                                    Err(_) => {
-                                                        // Timeout waiting for packet — still emit diagnostics!
-                                                        streamer.request_keyframe();
                                                     }
                                                 }
                                                 if last_diag.elapsed().as_secs() >= 2 {
@@ -518,6 +536,7 @@ async fn handle_signaling_socket(
                                                                 "sentPkts": sent_pkts,
                                                                 "sentKf": sent_kf,
                                                                 "sentBytes": sent_bytes,
+                                                                "sentAudio": sent_audio,
                                                                 "dropped": dropped,
                                                                 "lagged": lagged,
                                                                 "waitingKf": !waited_kf,
@@ -529,7 +548,7 @@ async fn handle_signaling_socket(
                                                 }
                                             }
                                             tracing::info!(
-                                                "[relay] Viewer {pid} relay loop ended (sent_pkts={sent_pkts} sent_kf={sent_kf} dropped={dropped} lagged={lagged})"
+                                                "[relay] Viewer {pid} relay loop ended (sent_pkts={sent_pkts} sent_kf={sent_kf} sent_audio={sent_audio} dropped={dropped} lagged={lagged})"
                                             );
                                         }));
                                         continue;

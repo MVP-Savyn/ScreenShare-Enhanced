@@ -71,6 +71,9 @@ jobs:
             daemon/target/x86_64-apple-darwin/release/screenshare-daemon \
             -output daemon/target/release/screenshare-daemon
           chmod 755 daemon/target/release/screenshare-daemon
+          # Ad-hoc sign the Universal Mach-O binary so Apple Silicon (arm64) never hits invalid code signature kills
+          codesign --force --sign - --timestamp=none daemon/target/release/screenshare-daemon
+          codesign --verify --verbose daemon/target/release/screenshare-daemon
           node addon/build-addon.mjs
       - name: Package macOS Universal zip & tar.gz
         run: |
@@ -133,12 +136,19 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.1.0' }}
         run: |
           set -e
-          FILES=$(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \))
+          FILES=$(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) | sort)
+          mkdir -p checksums
+          rm -f checksums/SHA256SUMS.txt
+          for f in $FILES; do
+            sha256sum "$f" | awk '{print $1 "  " $2}' | sed 's|  artifacts/[^/]*/|  |' >> checksums/SHA256SUMS.txt
+          done
+          cat checksums/SHA256SUMS.txt
+          ASSETS="$FILES checksums/SHA256SUMS.txt"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" $FILES --clobber --repo "${{ github.repository }}"
+            gh release upload "$TAG" $ASSETS --clobber --repo "${{ github.repository }}"
           else
-            gh release create "$TAG" $FILES \
+            gh release create "$TAG" $ASSETS \
               --repo "${{ github.repository }}" \
               --title "ScreenShare Enhanced $TAG" \
-              --notes "Paquetes multiplataforma (Windows x64, macOS Universal arm64+x86_64, Linux x64 compatible con Wayland/Hyprland)."
+              --notes "Paquetes multiplataforma (Windows x64, macOS Universal arm64+x86_64 firmado ad-hoc, Linux x64 compatible con Wayland/Hyprland) + SHA256SUMS.txt."
           fi

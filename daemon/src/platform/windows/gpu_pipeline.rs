@@ -112,11 +112,19 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
 }
 
 fn select_best_hardware_adapter() -> Result<(IDXGIAdapter1, String, u32, u64), String> {
+    select_adapter_for_target(None)
+}
+
+/// On Optimus / AMD Hybrid laptops, the internal monitor is often wired directly to the iGPU
+/// while a discrete GPU is also present. Prefer the physical adapter that actually owns `target_monitor`
+/// to avoid cross-adapter black frames in WGC/D3D11. Falls back to the best discrete GPU otherwise.
+fn select_adapter_for_target(target_monitor: Option<isize>) -> Result<(IDXGIAdapter1, String, u32, u64), String> {
     unsafe {
         let factory: IDXGIFactory1 =
             CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
 
         let mut best: Option<(i32, IDXGIAdapter1, String, u32, u64)> = None;
+        let mut monitor_owner: Option<(IDXGIAdapter1, String, u32, u64)> = None;
         let mut idx = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             idx += 1;
@@ -131,6 +139,21 @@ fn select_best_hardware_adapter() -> Result<(IDXGIAdapter1, String, u32, u64), S
                 || upper.contains("PARSEC")
                 || upper.contains("SUDOMAKER")
                 || upper.contains("SUNSHINE VIRTUAL");
+
+            if let Some(target_hmon) = target_monitor {
+                if !is_virtual && target_hmon != 0 {
+                    let mut out_idx = 0u32;
+                    while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                        out_idx += 1;
+                        if let Ok(odesc) = output.GetDesc() {
+                            if odesc.Monitor.0 as isize == target_hmon {
+                                monitor_owner = Some((adapter.clone(), name.clone(), desc.VendorId, vram_mb));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
 
             let score = if is_virtual {
                 -100
@@ -149,9 +172,93 @@ fn select_best_hardware_adapter() -> Result<(IDXGIAdapter1, String, u32, u64), S
             }
         }
 
+        if let Some(owner) = monitor_owner {
+            tracing::info!(
+                "[GPU Pipeline] Optimus/Hybrid match: selected monitor-owning adapter '{}' (vendor=0x{:04X}, vram={} MB)",
+                owner.1, owner.2, owner.3
+            );
+            return Ok(owner);
+        }
+
         best.map(|(_, a, n, v, m)| (a, n, v, m))
             .ok_or_else(|| "No DXGI graphics adapter found".to_string())
     }
+}
+
+/// Scans an Annex-B H.264 buffer into individual NAL slices (including their start codes).
+fn split_annex_b_nals(data: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, 3));
+                i += 3;
+                continue;
+            }
+            if i + 4 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, &(pos, sc)) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).map(|&(p, _)| p).unwrap_or(data.len());
+        if pos + sc < end {
+            let nal_type = data[pos + sc] & 0x1F;
+            out.push((nal_type, &data[pos..end]));
+        }
+    }
+    out
+}
+
+/// Caches SPS (NAL 7) and PPS (NAL 8) from the H.264 Annex-B stream and prepends them
+/// before any IDR (NAL 5) packet that omits them. Prevents black screen in WebCodecs Relay
+/// and with AMD/Intel hardware MFTs that only emit SPS/PPS on the very first frame.
+fn ensure_idr_has_sps_pps(
+    data: &[u8],
+    is_keyframe: bool,
+    cached_sps: &mut Option<Vec<u8>>,
+    cached_pps: &mut Option<Vec<u8>>,
+) -> Vec<u8> {
+    let nals = split_annex_b_nals(data);
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut has_idr = false;
+    for &(nal_type, slice) in &nals {
+        match nal_type {
+            7 => {
+                *cached_sps = Some(slice.to_vec());
+                has_sps = true;
+            }
+            8 => {
+                *cached_pps = Some(slice.to_vec());
+                has_pps = true;
+            }
+            5 => {
+                has_idr = true;
+            }
+            _ => {}
+        }
+    }
+
+    if (is_keyframe || has_idr) && (!has_sps || !has_pps) {
+        if let (Some(ref sps), Some(ref pps)) = (cached_sps.as_ref(), cached_pps.as_ref()) {
+            let mut merged = Vec::with_capacity(sps.len() + pps.len() + data.len());
+            if !has_sps {
+                merged.extend_from_slice(sps);
+            }
+            if !has_pps {
+                merged.extend_from_slice(pps);
+            }
+            merged.extend_from_slice(data);
+            return merged;
+        }
+    }
+    data.to_vec()
 }
 
 fn create_d3d11_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
@@ -1171,7 +1278,11 @@ fn run_live_session(
             AvSetMmThreadCharacteristicsW(&HSTRING::from("Games"), &mut mmcss_idx).ok();
 
         let result = (|| -> Result<(), String> {
-            let (adapter, adapter_name, _vendor_id, _vram_mb) = select_best_hardware_adapter()?;
+            let target_hmon = match target {
+                CaptureTarget::Monitor(hmon) => Some(hmon),
+                CaptureTarget::Window(_) => None,
+            };
+            let (adapter, adapter_name, _vendor_id, _vram_mb) = select_adapter_for_target(target_hmon.copied())?;
             let (device, context) = create_d3d11_device(&adapter)?;
 
             let mut reset_token = 0u32;
@@ -1244,6 +1355,10 @@ fn run_live_session(
             let mut win_frames = 0u64;
             let mut win_bytes = 0u64;
             let mut last_tex: Option<ID3D11Texture2D> = None;
+            let mut cached_sps: Option<Vec<u8>> = None;
+            let mut cached_pps: Option<Vec<u8>> = None;
+            let capture_started = Instant::now();
+            let mut zero_frame_reported = false;
 
             while !stop.load(Ordering::Acquire) {
                 // In-place hot-reconfig: keep D3D11 + WGC capture session alive, rebuild ONLY scaler + NVENC!
@@ -1328,7 +1443,13 @@ fn run_live_session(
                     let nv12 = scaler.convert_bgra_to_nv12(tex)?;
                     let wall_pts_us = stream_epoch.elapsed().as_micros() as u64;
                     let pkts = encoder.encode_d3d11_nv12(nv12, wall_pts_us)?;
-                    for pkt in pkts {
+                    for mut pkt in pkts {
+                        pkt.data = ensure_idr_has_sps_pps(
+                            &pkt.data,
+                            pkt.is_keyframe,
+                            &mut cached_sps,
+                            &mut cached_pps,
+                        );
                         win_frames += 1;
                         win_bytes += pkt.data.len() as u64;
                         total_pkts.fetch_add(1, Ordering::Relaxed);
@@ -1336,6 +1457,13 @@ fn run_live_session(
                             total_kf.fetch_add(1, Ordering::Relaxed);
                         }
                         let _ = tx.send(pkt);
+                    }
+                } else if !zero_frame_reported && capture_started.elapsed() >= Duration::from_secs(4) {
+                    zero_frame_reported = true;
+                    let msg = "WGC_ZERO_FRAMES: WGC no entregó ningún fotograma en 4s (posible bloqueo anti-cheat / fullscreen exclusivo / driver antiguo). Activando fallback automático.";
+                    tracing::warn!("[GPU Pipeline] {msg}");
+                    if let Ok(mut g) = stats.write() {
+                        g.last_error = Some(msg.to_string());
                     }
                 }
 
@@ -1375,5 +1503,37 @@ fn run_live_session(
         }
         let _ = MFShutdown();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepends_cached_sps_pps_to_idr_without_parameter_sets() {
+        let mut sps: Option<Vec<u8>> = None;
+        let mut pps: Option<Vec<u8>> = None;
+
+        // First packet contains SPS + PPS + IDR
+        let first = [
+            0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x2a, // SPS (nal 7)
+            0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, // PPS (nal 8)
+            0, 0, 0, 1, 0x65, 0xaa, 0xbb,       // IDR (nal 5)
+        ];
+        let out1 = ensure_idr_has_sps_pps(&first, true, &mut sps, &mut pps);
+        assert_eq!(out1, first);
+        assert!(sps.is_some());
+        assert!(pps.is_some());
+
+        // Second IDR omits SPS/PPS (common on AMD AMF / Intel QSV)
+        let bare_idr = [0, 0, 0, 1, 0x65, 0xcc, 0xdd];
+        let out2 = ensure_idr_has_sps_pps(&bare_idr, true, &mut sps, &mut pps);
+        assert_eq!(out2, first[..16].iter().chain(bare_idr.iter()).copied().collect::<Vec<u8>>());
+
+        // Non-keyframe delta slice is left untouched
+        let delta = [0, 0, 0, 1, 0x41, 0x11, 0x22];
+        let out3 = ensure_idr_has_sps_pps(&delta, false, &mut sps, &mut pps);
+        assert_eq!(out3, delta);
     }
 }

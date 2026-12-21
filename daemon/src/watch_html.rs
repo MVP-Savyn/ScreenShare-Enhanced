@@ -75,6 +75,9 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
       video.muted = false;
       video.play().catch(() => {});
     }
+    if (relayAudioCtx && relayAudioCtx.state === "suspended") {
+      relayAudioCtx.resume().catch(() => {});
+    }
     try {
       if (window.parent && window.parent !== window) {
         window.parent.postMessage({ type: "sse-toggle-expand" }, "*");
@@ -126,6 +129,9 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
   let relayFrames = 0;
   let relayRxPkts = 0;
   let relayRxKf = 0;
+  let relayRxAudio = 0;
+  let relayAudioCtx = null;
+  let relayAudioNextTime = 0;
   let relayDecodeErrors = 0;
   let relayBytes = 0;
   let relayPrevFrames = 0;
@@ -233,10 +239,51 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     }
   }
 
+  function handleRelayAudio(buf) {
+    const view = new DataView(buf);
+    if (buf.byteLength < 15) return;
+    const sampleRate = view.getUint32(1, true) || 48000;
+    const channels = Math.max(1, Math.min(2, view.getUint16(5, true) || 2));
+    const pcmBytes = buf.slice(7);
+    const frameCount = Math.floor(pcmBytes.byteLength / (4 * channels));
+    if (frameCount <= 0) return;
+    relayRxAudio++;
+    try {
+      if (!relayAudioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        relayAudioCtx = new AC({ sampleRate });
+        relayAudioNextTime = relayAudioCtx.currentTime + 0.06;
+      }
+      if (relayAudioCtx.state === "suspended") {
+        relayAudioCtx.resume().catch(() => {});
+      }
+      const samples = new Float32Array(pcmBytes);
+      const ab = relayAudioCtx.createBuffer(channels, frameCount, sampleRate);
+      for (let ch = 0; ch < channels; ch++) {
+        const out = ab.getChannelData(ch);
+        for (let i = 0; i < frameCount; i++) out[i] = samples[i * channels + ch] || 0;
+      }
+      const src = relayAudioCtx.createBufferSource();
+      src.buffer = ab;
+      src.connect(relayAudioCtx.destination);
+      const now = relayAudioCtx.currentTime;
+      if (relayAudioNextTime < now || relayAudioNextTime > now + 0.25) {
+        relayAudioNextTime = now + 0.05;
+      }
+      src.start(relayAudioNextTime);
+      relayAudioNextTime += ab.duration;
+    } catch {}
+  }
+
   function handleRelayBinary(buf) {
     if (!relayMode) return;
     const u8 = new Uint8Array(buf);
     if (u8.byteLength < 10) return;
+    if (u8[0] === 0x02) {
+      handleRelayAudio(buf);
+      return;
+    }
     const isKey = (u8[0] & 1) === 1;
     const view = new DataView(buf);
     const ptsUs = Number(view.getBigUint64(1, true));
