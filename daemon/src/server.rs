@@ -1,10 +1,11 @@
 use crate::audio_opus::{f32_le_bytes_to_i16_le_bytes, OpusBroadcaster};
+use crate::iroh_transport::{IrohInfoResponse, IrohManager, IROH_ALPN};
 use crate::media_rtc::MediaRtcHub;
 use crate::platform::{self, AudioManager};
-use crate::signaling::{PeerConn, SignalingHub};
+use crate::signaling::{compute_dynamic_situation_ceiling_bps, PeerConn, SignalingHub};
 use crate::tunnel::TunnelManager;
 use crate::turn_client::TurnConfig;
-use crate::types::{AudioStartRequest, RoomCreateRequest};
+use crate::types::{AudioStartRequest, RoomCloseRequest, RoomCreateRequest};
 use crate::utils::{constant_time_eq, detect_lan_ip, generate_token};
 use crate::watch_html::WATCH_HTML;
 use axum::{
@@ -34,6 +35,7 @@ pub struct AppState {
     pub opus: Arc<OpusBroadcaster>,
     pub tunnel: Arc<TunnelManager>,
     pub media_rtc: Arc<MediaRtcHub>,
+    pub iroh: Arc<IrohManager>,
 }
 
 fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> String {
@@ -52,6 +54,22 @@ fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> String {
         }
     }
     peer_addr.ip().to_string()
+}
+
+fn detect_tunnel_provider(public_url: Option<&str>) -> &'static str {
+    let Some(u) = public_url else {
+        return "none";
+    };
+    let lower = u.to_ascii_lowercase();
+    if lower.contains(".trycloudflare.com") {
+        "cloudflare"
+    } else if lower.contains(".lhr.life") {
+        "localhost.run"
+    } else if !lower.trim().is_empty() {
+        "custom"
+    } else {
+        "none"
+    }
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> bool {
@@ -80,8 +98,10 @@ pub fn build_public_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(serde_json::json!({ "ok": true, "service": "screenshare-enhanced" })) }))
         .route("/api/room-alive", get(api_room_alive))
+        .route("/api/iroh-info", get(api_iroh_info))
         .route("/", get(watch_page_handler))
         .route("/watch", get(watch_page_handler))
+        .route("/watch/", get(watch_page_handler))
         .route("/preview.jpg", get(preview_image_handler))
         .route("/ws", get(ws_signaling_handler))
         .layer(cors)
@@ -105,7 +125,11 @@ pub fn build_control_router(state: AppState) -> Router {
         .route("/api/stream/stats", get(api_stream_stats))
         .route("/api/stream/config", post(api_stream_config))
         .route("/api/stream/preview-ws", get(api_stream_preview_ws))
+        .route("/api/iroh/watch/start", post(api_iroh_watch_start))
+        .route("/api/iroh/watch/stop", post(api_iroh_watch_stop))
+        .route("/api/iroh/watch/ws", get(api_iroh_watch_ws))
         .route("/api/tunnel/start", post(api_tunnel_start))
+        .route("/api/tunnel/prewarm", post(api_tunnel_prewarm))
         .route("/api/tunnel/stop", post(api_tunnel_stop))
         .route("/api/tunnel/status", get(api_tunnel_status))
         .with_state(state)
@@ -134,6 +158,197 @@ async fn api_room_alive(
     let alive = state.hub.validate_join(room_id, token, "viewer").is_some();
     let status = if alive { StatusCode::OK } else { StatusCode::NOT_FOUND };
     (status, Json(serde_json::json!({ "alive": alive }))).into_response()
+}
+
+async fn api_iroh_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<WatchQuery>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, peer_addr);
+    let (Some(room_id), Some(token)) = (q.room.as_deref(), q.token.as_deref()) else {
+        return (StatusCode::BAD_REQUEST, Json(IrohInfoResponse {
+            enabled: false,
+            alpn: String::from_utf8_lossy(IROH_ALPN).to_string(),
+            endpoint_addr: None,
+            error: Some("missing_params".to_string()),
+        })).into_response();
+    };
+    if state.hub.validate_join(room_id, token, "viewer").is_none() {
+        return (StatusCode::FORBIDDEN, Json(IrohInfoResponse {
+            enabled: false,
+            alpn: String::from_utf8_lossy(IROH_ALPN).to_string(),
+            endpoint_addr: None,
+            error: Some("invalid_token".to_string()),
+        })).into_response();
+    }
+    tracing::info!("[iroh] /api/iroh-info requested by {client_ip} for room={room_id}");
+    state.iroh.ensure_host_listener(
+        state.hub.clone(),
+        state.media_rtc.clone(),
+        state.opus.clone(),
+        state.audio.clone(),
+    );
+    match state.iroh.endpoint_addr().await {
+        Ok(addr) => Json(IrohInfoResponse {
+            enabled: true,
+            alpn: String::from_utf8_lossy(IROH_ALPN).to_string(),
+            endpoint_addr: Some(addr),
+            error: None,
+        }).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(IrohInfoResponse {
+            enabled: false,
+            alpn: String::from_utf8_lossy(IROH_ALPN).to_string(),
+            endpoint_addr: None,
+            error: Some(e),
+        })).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IrohWatchStartRequest {
+    watch_url: String,
+    viewer_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IrohWatchStopRequest {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct IrohWsQuery {
+    session: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_iroh_watch_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<IrohWatchStartRequest>,
+) -> Response {
+    if !check_auth(&state, &headers, None) {
+        return unauthorized();
+    }
+    let name = req.viewer_name.unwrap_or_else(|| "Espectador".to_string());
+    match state.iroh.start_watch_session(&req.watch_url, &name).await {
+        Ok(sess) => {
+            let mode = sess.mode.read().await.clone();
+            let rtt_ms = *sess.rtt_ms.read().await;
+            let ws_path = format!(
+                "/api/iroh/watch/ws?session={}&token={}",
+                sess.session_id, state.auth_token
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "sessionId": sess.session_id,
+                "wsPath": ws_path,
+                "mode": mode,
+                "rttMs": rtt_ms.map(|r| (r * 10.0).round() / 10.0),
+                "hostName": sess.host_name,
+                "sourceTitle": sess.source_title,
+                "width": sess.width,
+                "height": sess.height,
+                "fps": sess.fps
+            })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": e })),
+        ).into_response(),
+    }
+}
+
+async fn api_iroh_watch_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<IrohWatchStopRequest>,
+) -> Response {
+    if !check_auth(&state, &headers, None) {
+        return unauthorized();
+    }
+    state.iroh.stop_watch_session(&req.session_id);
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn api_iroh_watch_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<IrohWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized();
+    }
+    let Some(sid) = q.session else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(sess) = state.iroh.get_watch_session(&sid) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    ws.on_upgrade(move |mut socket| async move {
+        let mut rx = sess.tx.subscribe();
+        let mut srx = sess.status_tx.subscribe();
+        let init_mode = sess.mode.read().await.clone();
+        let init_rtt = *sess.rtt_ms.read().await;
+        let _ = socket
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "iroh-ready",
+                    "mode": init_mode,
+                    "rttMs": init_rtt.map(|r| (r * 10.0).round() / 10.0),
+                    "hostName": sess.host_name,
+                    "sourceTitle": sess.source_title,
+                    "width": sess.width,
+                    "height": sess.height,
+                    "fps": sess.fps
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = sess.keyframe_tx.send(());
+        loop {
+            tokio::select! {
+                _ = sess.cancel.cancelled() => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(bin) => {
+                            if socket.send(Message::Binary(bin.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = sess.keyframe_tx.send(());
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                sres = srx.recv() => {
+                    if let Ok(txt) = sres {
+                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                inc = socket.recv() => {
+                    match inc {
+                        Some(Ok(Message::Text(txt))) => {
+                            if txt.contains("kf") {
+                                let _ = sess.keyframe_tx.send(());
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn watch_page_handler(
@@ -419,13 +634,90 @@ async fn handle_signaling_socket(
                                     );
                                     tracing::info!("[swarm] Queued viewer {qid} attached to ready parent {pid} (depth={depth})");
                                 }
+                                // Rescue any viewers currently stuck on Relay via this newly-ready healthy bridge!
+                                let rescue_targets = room.pick_relay_rescue_targets(&peer_id);
+                                for rid in rescue_targets {
+                                    let rname = room.peers.get(&rid).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
+                                    room.send_to(
+                                        &peer_id,
+                                        serde_json::json!({
+                                            "type": "swarm-add-child",
+                                            "childId": rid,
+                                            "childName": rname,
+                                            "rescue": true
+                                        })
+                                        .to_string(),
+                                    );
+                                    tracing::info!("[swarm] Rescue triggered: offering {peer_id} as P2P bridge to relay viewer {rid}");
+                                }
                                 continue;
                             }
                             Some("swarm-stats") => {
                                 let rtt = val.get("rttMs").and_then(|v| v.as_f64());
                                 let loss = val.get("lossPct").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                                 let can_relay = val.get("canRelay").and_then(|v| v.as_bool()).unwrap_or(false);
-                                room.update_peer_health(&peer_id, rtt, loss, can_relay);
+                                let nat_tier = val.get("natTier").and_then(|v| v.as_u64()).map(|n| n as u8);
+                                room.update_peer_health_with_nat(&peer_id, rtt, loss, can_relay, nat_tier);
+                                if can_relay {
+                                    let rescue_targets = room.pick_relay_rescue_targets(&peer_id);
+                                    for rid in rescue_targets {
+                                        let rname = room.peers.get(&rid).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
+                                        room.send_to(
+                                            &peer_id,
+                                            serde_json::json!({
+                                                "type": "swarm-add-child",
+                                                "childId": rid,
+                                                "childName": rname,
+                                                "rescue": true
+                                            })
+                                            .to_string(),
+                                        );
+                                        tracing::info!("[swarm] Bridge upgrade rescue: offering {peer_id} (natTier={:?}) to relay viewer {rid}", nat_tier);
+                                    }
+                                }
+                                continue;
+                            }
+                            Some("direct-failed") => {
+                                // Before letting this viewer fall back to Relay, check if a healthy Swarm bridge exists!
+                                if let Some((bridge_id, depth)) = room.pick_best_parent(&peer_id) {
+                                    let is_bridge_relay = room.swarm_nodes.get(&bridge_id).map(|n| n.is_relay).unwrap_or(true);
+                                    if !is_bridge_relay {
+                                        room.send_to(
+                                            &peer_id,
+                                            serde_json::json!({
+                                                "type": "bridge-trying",
+                                                "parentPeerId": bridge_id,
+                                                "swarmDepth": depth + 1
+                                            })
+                                            .to_string(),
+                                        );
+                                        room.send_to(
+                                            &bridge_id,
+                                            serde_json::json!({
+                                                "type": "swarm-add-child",
+                                                "childId": peer_id,
+                                                "childName": name,
+                                                "rescue": true
+                                            })
+                                            .to_string(),
+                                        );
+                                        tracing::info!("[swarm] direct-failed for {peer_id}; routing via healthy bridge {bridge_id}");
+                                        continue;
+                                    }
+                                }
+                                room.send_to(&peer_id, serde_json::json!({ "type": "no-bridge" }).to_string());
+                                continue;
+                            }
+                            Some("relay-stop") => {
+                                if let Some(rt) = relay_task.take() {
+                                    rt.abort();
+                                }
+                                if let Some(bridge_id) = val.get("bridgeId").and_then(|v| v.as_str()) {
+                                    if room.promote_rescued_viewer(&peer_id, bridge_id) {
+                                        state.media_rtc.mark_peer_swarm(&peer_id, name.clone());
+                                        tracing::info!("[swarm] Viewer {peer_id} successfully promoted from Relay to Swarm bridge {bridge_id}");
+                                    }
+                                }
                                 continue;
                             }
                             Some("viewer-diag") => {
@@ -492,7 +784,11 @@ async fn handle_signaling_socket(
                                     #[cfg(windows)]
                                     if let Some(streamer) = state.media_rtc.streamer().await {
                                         // Stop unused UDP peer & free direct host slot while keeping viewer counted!
+                                        let tun_url = state.tunnel.state().public_url;
+                                        let provider = detect_tunnel_provider(tun_url.as_deref());
+                                        let transport_tag = if provider == "localhost.run" { "relay-ssh" } else { "relay-cf" };
                                         room.mark_peer_relay_mode(&peer_id);
+                                        room.mark_peer_transport(&peer_id, transport_tag);
                                         let vname = room.peers.get(&peer_id).map(|p| p.meta.name.clone()).unwrap_or_else(|| "Espectador".to_string());
                                         state.media_rtc.mark_peer_relay(&peer_id, vname.clone());
                                         state.opus.ensure_started(state.audio.clone());
@@ -503,6 +799,8 @@ async fn handle_signaling_socket(
                                         let rtx_audio = relay_tx.clone();
                                         let pid = peer_id.clone();
                                         let room_clone = room.clone();
+                                        let rtc_clone = state.media_rtc.clone();
+                                        let streamer_ctrl = streamer.clone();
                                         streamer.request_keyframe();
                                         let init_stats = streamer.stats();
                                         let audio_label = if want_pcm16 { "pcm-i16-48k" } else { "opus-48k-128k" };
@@ -529,6 +827,7 @@ async fn handle_signaling_socket(
                                             let mut sent_bytes = 0u64;
                                             let mut sent_audio = 0u64;
                                             let mut dropped = 0u64;
+                                            let mut prev_dropped = 0u64;
                                             let mut lagged = 0u64;
                                             let started = std::time::Instant::now();
                                             let mut last_diag = std::time::Instant::now();
@@ -618,6 +917,22 @@ async fn handle_signaling_socket(
                                                 }
                                                 if last_diag.elapsed().as_secs() >= 2 {
                                                     let hs = streamer.stats();
+                                                    let dropped_recent = dropped > prev_dropped;
+                                                    prev_dropped = dropped;
+                                                    let host_max_bps = rtc_clone.host_max_bitrate_bps();
+                                                    let cur_eff = rtc_clone.effective_bitrate_bps();
+                                                    let (next_br, _reason) = compute_dynamic_situation_ceiling_bps(
+                                                        host_max_bps,
+                                                        room_clone.upload_budget_mbps,
+                                                        room_clone.direct_host_viewer_count(),
+                                                        room_clone.relay_viewer_count(),
+                                                        dropped_recent,
+                                                        cur_eff,
+                                                    );
+                                                    if next_br.abs_diff(cur_eff) >= 250_000 {
+                                                        streamer_ctrl.set_bitrate_only(next_br);
+                                                        rtc_clone.set_effective_bitrate_bps(next_br);
+                                                    }
                                                     if sent_pkts == 0 && !warned_no_kf && started.elapsed().as_secs() >= 2 {
                                                         warned_no_kf = true;
                                                         tracing::warn!(
@@ -735,8 +1050,16 @@ async fn api_capabilities(State(state): State<AppState>, headers: HeaderMap) -> 
     );
     let mut val = serde_json::to_value(&caps).unwrap_or_default();
     #[cfg(windows)]
-    if let Ok(gpu) = platform::windows::gpu_pipeline::probe_gpu_capabilities() {
-        val["gpu"] = serde_json::to_value(gpu).unwrap_or(serde_json::Value::Null);
+    {
+        static GPU_CAPS_CACHE: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+        let cached = GPU_CAPS_CACHE.get_or_init(|| {
+            platform::windows::gpu_pipeline::probe_gpu_capabilities()
+                .ok()
+                .and_then(|gpu| serde_json::to_value(gpu).ok())
+        });
+        if let Some(gpu_val) = cached {
+            val["gpu"] = gpu_val.clone();
+        }
     }
     Json(val).into_response()
 }
@@ -782,6 +1105,12 @@ async fn api_stream_start(
                 let st = streamer.stats();
                 state.opus.ensure_started(state.audio.clone());
                 state.media_rtc.set_streamer(Some(Arc::new(streamer))).await;
+                state.iroh.ensure_host_listener(
+                    state.hub.clone(),
+                    state.media_rtc.clone(),
+                    state.opus.clone(),
+                    state.audio.clone(),
+                );
                 return Json(serde_json::json!({ "ok": true, "stats": st })).into_response();
             }
             Err(e) => {
@@ -808,6 +1137,7 @@ async fn api_stream_stop(State(state): State<AppState>, headers: HeaderMap) -> R
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
+    state.iroh.disconnect_all_host_viewers();
     state.media_rtc.stop_streamer().await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
@@ -819,19 +1149,60 @@ async fn api_stream_stats(State(state): State<AppState>, headers: HeaderMap) -> 
     #[cfg(windows)]
     if let Some(s) = state.media_rtc.streamer().await {
         let mut st = serde_json::to_value(s.stats()).unwrap_or_default();
+        let iroh_sum = state.iroh.host_summary().await;
+        let iroh_total = iroh_sum.direct_count + iroh_sum.relay_count;
         let (max_rtt, worst_loss) = state.media_rtc.peer_net_summary();
-        st["viewers"] = serde_json::json!(state.media_rtc.peer_count());
-        st["viewerNames"] = serde_json::json!(state.media_rtc.peer_names());
+        let mut viewer_names = state.media_rtc.peer_names();
+        for iv in &iroh_sum.viewers {
+            viewer_names.push(iv.name.clone());
+        }
+        st["viewers"] = serde_json::json!(state.media_rtc.peer_count() + iroh_total);
+        st["viewerNames"] = serde_json::json!(viewer_names);
+        st["iroh"] = serde_json::json!(iroh_sum);
         st["effectiveBitrateBps"] = serde_json::json!(state.media_rtc.effective_bitrate_bps());
         st["maxRttMs"] = serde_json::json!(max_rtt);
         st["worstLossPct"] = serde_json::json!((worst_loss * 100.0 * 10.0).round() / 10.0);
         if let Some(entry) = state.hub.rooms.iter().next() {
             let r = entry.value();
-            st["directViewers"] = serde_json::json!(r.direct_host_viewer_count());
-            st["swarmViewers"] = serde_json::json!(r.swarm_viewer_count());
-            st["relayViewers"] = serde_json::json!(r.relay_viewer_count());
+            let direct_c = r.direct_host_viewer_count();
+            let swarm_c = r.swarm_viewer_count();
+            let relay_c = r.relay_viewer_count();
+            let tun_url = state.tunnel.state().public_url;
+            let provider = detect_tunnel_provider(tun_url.as_deref());
+            let host_max_bps = state.media_rtc.host_max_bitrate_bps();
+            let eff_bps = state.media_rtc.effective_bitrate_bps();
+            let (_, cap_reason) = compute_dynamic_situation_ceiling_bps(
+                host_max_bps,
+                r.upload_budget_mbps,
+                direct_c + iroh_total,
+                relay_c,
+                false,
+                eff_bps,
+            );
+            st["directViewers"] = serde_json::json!(direct_c);
+            st["swarmViewers"] = serde_json::json!(swarm_c);
+            st["relayViewers"] = serde_json::json!(relay_c);
             st["maxDirectViewers"] = serde_json::json!(r.max_direct_viewers);
             st["maxRelayViewers"] = serde_json::json!(r.max_relay_viewers);
+            st["qualityCapReason"] = serde_json::json!(cap_reason);
+            let mut routing = r.routing_summary(provider, eff_bps, host_max_bps, cap_reason.as_deref());
+            routing["irohDirect"] = serde_json::json!(iroh_sum.direct_count);
+            routing["irohRelay"] = serde_json::json!(iroh_sum.relay_count);
+            routing["irohEnabled"] = serde_json::json!(iroh_sum.enabled);
+            if let Some(arr) = routing.get_mut("viewers").and_then(|v| v.as_array_mut()) {
+                for iv in &iroh_sum.viewers {
+                    arr.push(serde_json::json!({
+                        "name": iv.name,
+                        "mode": iv.mode,
+                        "natTier": if iv.mode == "iroh-direct" { 0 } else { 2 },
+                        "parentName": serde_json::Value::Null,
+                        "childrenCount": 0,
+                        "rttMs": iv.rtt_ms,
+                        "lossPct": 0.0
+                    }));
+                }
+            }
+            st["routing"] = routing;
         }
         return Json(st).into_response();
     }
@@ -1033,11 +1404,16 @@ async fn api_room_create(
     }
 
     let prefer_tunnel = req.prefer_tunnel.unwrap_or(true);
-    let mut public_url = state.tunnel.state().public_url;
+    let public_url = state
+        .tunnel
+        .state()
+        .public_url
+        .filter(|u| !u.is_empty());
+    // Never block room creation on Cloudflare Quick Tunnel cold start:
+    // if a verified warm tunnel is ready, attach it instantaneously (<1ms);
+    // otherwise start/continue warming it in the background while GPU capture begins.
     if prefer_tunnel && public_url.is_none() {
-        if let Ok(t) = state.tunnel.start_quick_tunnel(state.media_port).await {
-            public_url = t.public_url;
-        }
+        state.tunnel.ensure_prewarmed(state.media_port);
     }
     let lan_ip = detect_lan_ip();
     let info = state
@@ -1047,16 +1423,26 @@ async fn api_room_create(
     Json(info).into_response()
 }
 
-async fn api_room_close(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn api_room_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Option<Json<RoomCloseRequest>>,
+) -> Response {
     if !check_auth(&state, &headers, None) {
         return unauthorized();
     }
+    // Reuse the verified warm tunnel across rooms in the same daemon lifetime (each room gets fresh
+    // random room_id + join_token anyway) so we avoid Cloudflare Quick Tunnel HTTP 429 rate limits!
+    let rotate_tunnel = req.and_then(|Json(r)| r.rotate_tunnel).unwrap_or(false);
+    state.iroh.disconnect_all_host_viewers();
     state.media_rtc.stop_streamer().await;
     state.media_rtc.set_turn_config(None).await;
     state.hub.close_all("El host ha cerrado la transmisión.");
     state.opus.stop();
     state.audio.stop();
-    state.tunnel.stop().await;
+    if rotate_tunnel {
+        state.tunnel.rotate_in_background(state.media_port);
+    }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1065,12 +1451,13 @@ async fn api_room_status(State(state): State<AppState>, headers: HeaderMap) -> R
         return unauthorized();
     }
     let lan_ip = detect_lan_ip();
-    let public_url = state.tunnel.state().public_url;
+    let tunnel = state.tunnel.state();
+    let public_url = tunnel.public_url.clone();
     let info = state
         .hub
         .active_room_info(state.media_port, lan_ip.as_deref(), public_url.as_deref())
         .await;
-    Json(serde_json::json!({ "room": info })).into_response()
+    Json(serde_json::json!({ "room": info, "tunnel": tunnel })).into_response()
 }
 
 async fn api_tunnel_start(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1081,6 +1468,14 @@ async fn api_tunnel_start(State(state): State<AppState>, headers: HeaderMap) -> 
         Ok(st) => Json(st).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e, "state": state.tunnel.state() }))).into_response(),
     }
+}
+
+async fn api_tunnel_prewarm(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&state, &headers, None) {
+        return unauthorized();
+    }
+    state.tunnel.ensure_prewarmed(state.media_port);
+    Json(state.tunnel.state()).into_response()
 }
 
 async fn api_tunnel_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {

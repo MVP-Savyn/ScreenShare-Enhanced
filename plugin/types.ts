@@ -80,6 +80,42 @@ export interface RoomInfo {
     createdAtMs: number;
 }
 
+export interface RoutingBridgeInfo {
+    name: string;
+    natTier: number;
+    childrenCount: number;
+}
+
+export interface RoutingViewerInfo {
+    name: string;
+    mode: "iroh-direct" | "iroh-relay" | "direct" | "swarm" | "turn" | "relay-cf" | "relay-ssh" | "queued" | string;
+    natTier: number;
+    parentName?: string | null;
+    childrenCount: number;
+    rttMs?: number | null;
+    lossPct?: number;
+}
+
+export interface RoutingSummary {
+    irohEnabled?: boolean;
+    irohDirect?: number;
+    irohRelay?: number;
+    direct: number;
+    swarm: number;
+    turn: number;
+    relayCf: number;
+    relaySsh: number;
+    queued: number;
+    tunnelProvider: string;
+    turnConfigured: boolean;
+    uploadBudgetMbps: number;
+    effectiveBitrateBps: number;
+    hostMaxBitrateBps: number;
+    qualityCapReason?: string | null;
+    bridges: RoutingBridgeInfo[];
+    viewers: RoutingViewerInfo[];
+}
+
 export interface StreamStats {
     codec: string;
     encoder?: string;
@@ -94,6 +130,8 @@ export interface StreamStats {
     viewerNames?: string[];
     linkType: "P2P Directo" | "Relay TURN" | "Conectando";
     audioMode: string;
+    qualityCapReason?: string | null;
+    routing?: RoutingSummary | null;
 }
 
 export interface DaemonSessionInfo {

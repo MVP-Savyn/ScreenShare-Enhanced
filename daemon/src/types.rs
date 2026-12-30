@@ -81,6 +81,15 @@ pub struct TunnelState {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomCloseRequest {
+    /// When true (default), destroys the used Quick Tunnel for privacy and immediately
+    /// pre-warms a fresh verified tunnel in the background for the next stream.
+    /// Set false when restarting/switching capture sources so the warm tunnel is reused.
+    pub rotate_tunnel: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomCreateRequest {

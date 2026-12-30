@@ -23,17 +23,47 @@ pub fn detect_global_ipv6() -> Option<Ipv6Addr> {
     }
 }
 
+/// Returns true only for globally routable public IPv4 addresses (rejects RFC1918, loopback,
+/// link-local, multicast, and RFC 6598 CGNAT `100.64.0.0/10` often assigned by ISP routers).
+pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
+        return false;
+    }
+    let o = ip.octets();
+    // Reject RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return false;
+    }
+    // Reject 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 TEST-NET
+    if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+    {
+        return false;
+    }
+    true
+}
+
 pub fn is_usable_global_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
     // Reject link-local fe80::/10
     if (seg0 & 0xffc0) == 0xfe80 {
         return false;
     }
-    // Reject unique-local fc00::/7
+    // Reject unique-local fc00::/7 (includes Radmin VPN fdfd::)
     if (seg0 & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Reject Teredo transition tunnel 2001:0000::/32 (unroutable Windows pseudo-interface)
+    if seg0 == 0x2001 && segs[1] == 0x0000 {
+        return false;
+    }
+    // Reject 6to4 transition tunnel 2002::/16
+    if seg0 == 0x2002 {
         return false;
     }
     // Reject IPv4-mapped ::ffff:0:0/96
@@ -114,10 +144,13 @@ pub async fn try_nat_pmp_map_udp(lan_ip: Ipv4Addr, internal_port: u16, lease_sec
                 return None;
             }
             let ext_port = u16::from_be_bytes([buf[10], buf[11]]);
-            if ext_port > 0 && !ext_ip.is_unspecified() {
+            if ext_port > 0 && is_public_ipv4(ext_ip) {
                 let mapped = SocketAddr::new(IpAddr::V4(ext_ip), ext_port);
                 info!("[nat-pmp] Mapped UDP {internal_port} -> {mapped} (lease={lease_secs}s)");
                 return Some(mapped);
+            }
+            if !is_public_ipv4(ext_ip) {
+                info!("[nat-pmp] Router WAN IP {ext_ip} is non-public (CGNAT/double-NAT); skipping srflx override");
             }
             None
         }
@@ -184,7 +217,8 @@ pub async fn try_upnp_map_udp(lan_ip: Ipv4Addr, internal_port: u16, lease_secs: 
         .await
         .ok()?;
     let ext_ip: Ipv4Addr = extract_xml_tag(&ext_resp, "NewExternalIPAddress")?.parse().ok()?;
-    if ext_ip.is_unspecified() || ext_ip.is_private() {
+    if !is_public_ipv4(ext_ip) {
+        info!("[upnp] Router WAN IP {ext_ip} is non-public (CGNAT/double-NAT); skipping UPnP srflx candidate");
         return None;
     }
 
@@ -273,8 +307,21 @@ mod tests {
         assert!(!is_usable_global_ipv6(Ipv6Addr::LOCALHOST));
         assert!(!is_usable_global_ipv6("fe80::1".parse().unwrap()));
         assert!(!is_usable_global_ipv6("fd12:3456::1".parse().unwrap()));
+        assert!(!is_usable_global_ipv6("2001:0:4625:9800:880:24d6:b08a:2244".parse().unwrap()));
+        assert!(!is_usable_global_ipv6("2002:c000:0204::1".parse().unwrap()));
         assert!(!is_usable_global_ipv6("::ffff:192.168.1.5".parse().unwrap()));
         assert!(is_usable_global_ipv6("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn rejects_cgnat_and_private_ipv4() {
+        assert!(!is_public_ipv4("100.67.83.222".parse().unwrap()));
+        assert!(!is_public_ipv4("100.127.255.254".parse().unwrap()));
+        assert!(!is_public_ipv4("192.168.1.1".parse().unwrap()));
+        assert!(!is_public_ipv4("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ipv4("127.0.0.1".parse().unwrap()));
+        assert!(is_public_ipv4("79.117.221.187".parse().unwrap()));
+        assert!(is_public_ipv4("100.63.255.255".parse().unwrap()));
     }
 
     #[test]

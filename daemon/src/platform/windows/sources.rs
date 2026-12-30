@@ -2,6 +2,7 @@
 //! Filters invisible, tool, minimized-only, system shell, and DWM-cloaked windows.
 
 use crate::types::{CaptureSource, SourceKind};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, TRUE};
@@ -110,7 +111,8 @@ pub fn list_monitors() -> Vec<CaptureSource> {
 }
 
 unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let out = &mut *(lparam as *mut Vec<CaptureSource>);
+    let ctx = &mut *(lparam as *mut WindowEnumCtx);
+    let out = &mut ctx.sources;
 
     if IsWindowVisible(hwnd) == 0 {
         return TRUE;
@@ -226,7 +228,11 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
 
-    let proc_name = process_name_for_pid(pid);
+    let proc_name = ctx
+        .pid_names
+        .entry(pid)
+        .or_insert_with(|| process_name_for_pid(pid))
+        .clone();
     if let Some(ref pname) = proc_name {
         let pl = pname.to_lowercase();
         if matches!(
@@ -267,13 +273,21 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
+struct WindowEnumCtx {
+    sources: Vec<CaptureSource>,
+    pid_names: HashMap<u32, Option<String>>,
+}
+
 pub fn list_windows() -> Vec<CaptureSource> {
-    let mut windows: Vec<CaptureSource> = Vec::new();
+    let mut ctx = WindowEnumCtx {
+        sources: Vec::new(),
+        pid_names: HashMap::new(),
+    };
     unsafe {
-        let ptr = &mut windows as *mut Vec<CaptureSource> as LPARAM;
+        let ptr = &mut ctx as *mut WindowEnumCtx as LPARAM;
         EnumWindows(Some(window_enum_proc), ptr);
     }
-    windows
+    ctx.sources
 }
 
 pub fn list_sources() -> Result<Vec<CaptureSource>, String> {

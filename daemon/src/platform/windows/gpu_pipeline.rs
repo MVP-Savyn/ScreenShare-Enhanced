@@ -54,7 +54,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, eAVEncH264VProfile_Main,
+    MF_VERSION, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED,
@@ -68,13 +68,23 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::Media::MediaFoundation::ICodecAPI;
 
-// Standard Windows ICodecAPI GUIDs (codecapi.h)
+// Standard Windows ICodecAPI GUIDs (verified against Windows SDK codecapi.h)
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID = GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c43423);
 const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID = GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID = GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID = GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
+const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID = GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID = GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 const RATE_CONTROL_LOW_DELAY_VBR: u32 = 3;
+
+#[inline]
+fn compute_max_bitrate_bps(mean_bps: u32) -> u32 {
+    // Give VBR 1.75x headroom to absorb fast window drags/motion without starving static text.
+    ((mean_bps as u64) * 7 / 4).min(80_000_000) as u32
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -619,8 +629,10 @@ impl HwH264Encoder {
             let mgr_raw = device_mgr.as_raw() as usize;
             let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_raw);
 
-            // Configure low-latency encoding before setting types
+            // Configure low-latency encoding with crisp desktop/text quality (zero extra FPS cost on GPU silicon)
             let codec_api = mft.cast::<ICodecAPI>().ok();
+            let max_bitrate_bps = compute_max_bitrate_bps(bitrate_bps);
+            let gop_size = fps.saturating_mul(4).max(60);
             if let Some(ref api) = codec_api {
                 let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
                 let _ = api.SetValue(
@@ -628,10 +640,14 @@ impl HwH264Encoder {
                     &VARIANT::from(RATE_CONTROL_LOW_DELAY_VBR),
                 );
                 let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(bitrate_bps));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &VARIANT::from(max_bitrate_bps));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(55u32));
                 let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(gop_size));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_H264_CABAC_ENABLE, &VARIANT::from(true));
             }
 
-            // Output media type (H.264 Main Profile, progressive)
+            // Output media type (H.264 High Profile + CABAC, progressive — sharper static text at same bitrate)
             let out_type = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType out: {e}"))?;
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
             out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
@@ -640,7 +656,7 @@ impl HwH264Encoder {
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
             out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| e.to_string())?;
-            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32).map_err(|e| e.to_string())?;
+            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32).map_err(|e| e.to_string())?;
             let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
             let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -1350,6 +1366,7 @@ fn run_live_session(
             let mut scaler = VideoScaler::new(&device, &context, src_w, src_h, dst_w, dst_h, fps)?;
             let mut encoder = HwH264Encoder::new(&device_mgr, dst_w, dst_h, fps, initial_bitrate)?;
             let mut current_bitrate = initial_bitrate;
+            let mut last_kf_sent = Instant::now() - Duration::from_secs(5);
 
             if let Ok(mut g) = stats.write() {
                 g.adapter = adapter_name.clone();
@@ -1402,6 +1419,7 @@ fn run_live_session(
                     scaler = VideoScaler::new(&device, &context, src_w, src_h, dst_w, dst_h, fps)?;
                     encoder = HwH264Encoder::new(&device_mgr, dst_w, dst_h, fps, current_bitrate)?;
                     encoder.force_keyframe();
+                    last_kf_sent = Instant::now();
                     next_tick = Instant::now();
                     win_start = Instant::now();
                     win_frames = 0;
@@ -1421,6 +1439,10 @@ fn run_live_session(
                     current_bitrate = desired_br;
                     if let Some(ref api) = encoder.codec_api {
                         let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(current_bitrate));
+                        let _ = api.SetValue(
+                            &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                            &VARIANT::from(compute_max_bitrate_bps(current_bitrate)),
+                        );
                     }
                 }
 
@@ -1451,7 +1473,10 @@ fn run_live_session(
                 }
 
                 if force_kf.swap(false, Ordering::AcqRel) {
-                    encoder.force_keyframe();
+                    if last_kf_sent.elapsed() >= Duration::from_millis(450) {
+                        encoder.force_keyframe();
+                        last_kf_sent = Instant::now();
+                    }
                 }
 
                 if let Some(ref tex) = last_tex {

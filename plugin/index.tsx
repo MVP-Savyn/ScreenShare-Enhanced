@@ -3,7 +3,7 @@ import definePlugin from "@utils/types";
 import { showToast, UserStore } from "@webpack/common";
 import { settings } from "./settings.ts";
 import "./styles.css";
-import type { AudioTarget, NativeCaptureSource, RoomInfo, ShareProfile, StreamStats } from "./types.ts";
+import type { AudioTarget, NativeCaptureSource, RoomInfo, RoutingSummary, ShareProfile, StreamStats } from "./types.ts";
 import { ScreenShareHostSession } from "./webrtc/peerHost.ts";
 import { createWasapiAudioTrack, type WasapiTrackHandle } from "./webrtc/wasapiAudio.ts";
 
@@ -22,6 +22,9 @@ const CAMERA_ICON_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="c
 const GEAR_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>`;
 const STOP_SCREEN_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 3a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7v1.5H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3V18h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2H4Zm5.7 4.7L12 10l2.3-2.3a1 1 0 1 1 1.4 1.4L13.4 11.4l2.3 2.3a1 1 0 1 1-1.4 1.4L12 12.8l-2.3 2.3a1 1 0 1 1-1.4-1.4l2.3-2.3-2.3-2.3a1 1 0 0 1 1.4-1.4Z"/></svg>`;
 const EYE_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`;
+const SEND_CHAT_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11Z"/><path d="m21.854 2.147-10.94 10.939"/></svg>`;
+const CHECK_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+const INFO_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4.2"/><circle cx="12" cy="8.2" r="0.6" fill="currentColor" stroke="none"/></svg>`;
 const SSE_RPC_APP_ID = "1026525568344264724";
 const SSE_RPC_SOCKET_ID = "ScreenShareEnhanced";
 
@@ -139,6 +142,13 @@ function configToProfile(cfg: StreamConfig): ShareProfile {
 
 interface ActiveShareState {
     starting: boolean;
+    preparingLink?: boolean;
+    pendingChatSend?: boolean;
+    pendingChatChannelId?: string | null;
+    inviteSentFlash?: boolean;
+    inviteFlashTimer?: number | null;
+    tunnelError?: string | null;
+    tunnelWaitTimer?: number | null;
     startedAtMs: number;
     voiceChannelId: string | null;
     guildId: string | null;
@@ -178,12 +188,18 @@ let overlayResFpsEl: HTMLElement | null = null;
 let overlayViewersCountEl: HTMLElement | null = null;
 let overlayViewersPopEl: HTMLElement | null = null;
 let overlayWarnEl: HTMLElement | null = null;
+let overlaySendBtnEl: HTMLButtonElement | null = null;
+let overlayRoutingEl: HTMLButtonElement | null = null;
+let overlayInfoBtnEl: HTMLButtonElement | null = null;
+let overlayInfoPopEl: HTMLElement | null = null;
+let routingInfoCleanup: (() => void) | null = null;
 let activeMenuCleanup: (() => void) | null = null;
 let pickerModalRoot: HTMLElement | null = null;
 let pickerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let focusCleanup: (() => void) | null = null;
 let nativePreviewCleanup: (() => void) | null = null;
 let domObserver: MutationObserver | null = null;
+let prewarmStartTimer: number | null = null;
 let domSyncTimer: number | null = null;
 
 let pipLeft = Math.max(24, window.innerWidth - 452);
@@ -234,13 +250,18 @@ async function postFormattedInvite(
     channelId: string,
     labelText: string,
     watchUrl: string
-): Promise<void> {
+): Promise<boolean> {
     await waitForUrlReady(watchUrl);
     const content = `[${labelText}](${watchUrl})`;
     const RestAPI = getRestAPI();
     if (!RestAPI?.post) {
-        await sendMessage(channelId, { content });
-        return;
+        try {
+            await sendMessage(channelId, { content });
+            return true;
+        } catch (err) {
+            console.warn("[ScreenShareEnhanced] Error publicando enlace en chat:", err);
+            return false;
+        }
     }
 
     try {
@@ -259,9 +280,15 @@ async function postFormattedInvite(
         if (msgId) {
             inviteMessages.push({ channelId, messageId: msgId });
         }
+        return true;
     } catch (err) {
         console.warn("[ScreenShareEnhanced] Error publicando enlace en chat:", err);
-        try { await sendMessage(channelId, { content }); } catch {}
+        try {
+            await sendMessage(channelId, { content });
+            return true;
+        } catch {
+            return false;
+        }
     }
 }
 
@@ -499,11 +526,6 @@ function openSettingsMenu(
                 label: "Copiar enlace local (LAN)",
                 onClick: () => copyWithToast(extras.localWatchUrl!, "Enlace local copiado")
             }] : []),
-            {
-                label: "Publicar vista previa en chat",
-                checked: Boolean(settings.store.postInviteToChat),
-                onClick: () => { settings.store.postInviteToChat = !settings.store.postInviteToChat; }
-            },
             {
                 label: "Mostrar stats en hover",
                 checked: Boolean(settings.store.showStatsHud),
@@ -915,11 +937,329 @@ function resolveViewerResFpsLabel(st: StreamStats | null): string {
     return `${res} • ${fps} FPS`;
 }
 
+function getEffectiveRoutingSummary(state: ActiveShareState): RoutingSummary {
+    const fromStats = state.stats?.routing;
+    if (fromStats) return fromStats;
+    const p = configToProfile(currentConfig);
+    const watchUrl = state.room?.watchUrl || "";
+    const tunnelProvider = /trycloudflare\.com/i.test(watchUrl)
+        ? "cloudflare"
+        : /localhost\.run|lhr\.life/i.test(watchUrl)
+            ? "localhost.run"
+            : watchUrl && !isLocalOnlyUrl(watchUrl)
+                ? "custom"
+                : "none";
+    const turnConfigured = Boolean(String(settings.store.customTurnUrl || "").trim());
+    const uploadBudgetMbps = Number(settings.store.uploadBudgetMbps || 0) || 0;
+    const isTurn = state.stats?.linkType === "Relay TURN";
+    const total = Math.max(0, state.stats?.viewers ?? 0);
+    return {
+        direct: isTurn ? 0 : total,
+        swarm: 0,
+        turn: isTurn ? total : 0,
+        relayCf: 0,
+        relaySsh: 0,
+        queued: 0,
+        tunnelProvider,
+        turnConfigured,
+        uploadBudgetMbps,
+        effectiveBitrateBps: p.maxBitrateBps,
+        hostMaxBitrateBps: p.maxBitrateBps,
+        qualityCapReason: state.stats?.qualityCapReason || null,
+        bridges: [],
+        viewers: (state.stats?.viewerNames || []).map(name => ({
+            name,
+            mode: isTurn ? "turn" : "direct",
+            natTier: 1,
+            parentName: null,
+            childrenCount: 0,
+            rttMs: state.stats?.rttMs ?? null,
+            lossPct: state.stats?.packetsLost ?? 0
+        }))
+    };
+}
+
+function formatShortRouteBadge(r: RoutingSummary, starting: boolean): { text: string; tone: "idle" | "p2p" | "swarm" | "relay" } {
+    if (starting) return { text: "Iniciando", tone: "idle" };
+    const irohD = r.irohDirect ?? 0;
+    const irohR = r.irohRelay ?? 0;
+    const parts: string[] = [];
+    if (irohD > 0) parts.push(`iroh P2P (${irohD})`);
+    if (r.direct > 0) parts.push(`WebRTC (${r.direct})`);
+    if (r.swarm > 0) parts.push(`Puente (${r.swarm})`);
+    if (r.turn > 0) parts.push(`TURN (${r.turn})`);
+    if (irohR > 0) parts.push(`iroh Relay (${irohR})`);
+    if (r.relayCf > 0) parts.push(`Relay CF (${r.relayCf})`);
+    if (r.relaySsh > 0) parts.push(`Relay SSH (${r.relaySsh})`);
+    if (r.queued > 0) parts.push(`Cola (${r.queued})`);
+    if (parts.length === 0) return { text: "Listo • iroh P2P", tone: "idle" };
+    const tone: "p2p" | "swarm" | "relay" =
+        (irohR > 0 || r.relayCf > 0 || r.relaySsh > 0) ? "relay" : r.swarm > 0 ? "swarm" : "p2p";
+    return { text: parts.join(" · "), tone };
+}
+
+function formatModeLabel(mode: string): string {
+    switch (mode) {
+        case "iroh-direct": return "iroh P2P (QUIC)";
+        case "iroh-relay": return "iroh Relay (QUIC)";
+        case "direct": return "WebRTC Directo";
+        case "swarm": return "Puente Swarm";
+        case "turn": return "TURN UDP";
+        case "relay-cf": return "Relay Cloudflare";
+        case "relay-ssh": return "Relay SSH";
+        case "queued": return "En cola";
+        default: return mode;
+    }
+}
+
+function formatNatTierLabel(tier: number): string {
+    if (tier === 0) return "IP pública";
+    if (tier === 1) return "Directo";
+    return "CGNAT/Relay";
+}
+
+function closeRoutingInfoPopover() {
+    if (routingInfoCleanup) {
+        routingInfoCleanup();
+        routingInfoCleanup = null;
+    }
+    if (overlayInfoPopEl) {
+        overlayInfoPopEl.remove();
+        overlayInfoPopEl = null;
+    }
+    overlayInfoBtnEl?.classList.remove("active");
+    if (!activeMenuCleanup) {
+        overlayRoot?.classList.remove("menu-open");
+    }
+}
+
+function renderRoutingInfoPopover(pop: HTMLElement, state: ActiveShareState) {
+    const r = getEffectiveRoutingSummary(state);
+    pop.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = "sse-rpop-header";
+    const hTitle = document.createElement("span");
+    hTitle.className = "sse-rpop-title";
+    hTitle.textContent = "Enrutamiento adaptativo";
+    const hBr = document.createElement("span");
+    hBr.className = "sse-rpop-bitrate";
+    const effMbps = (r.effectiveBitrateBps / 1_000_000).toFixed(1);
+    const maxMbps = (r.hostMaxBitrateBps / 1_000_000).toFixed(1);
+    hBr.textContent = `${effMbps} / ${maxMbps} Mbps`;
+    header.append(hTitle, hBr);
+    pop.appendChild(header);
+
+    const sub = document.createElement("div");
+    sub.className = "sse-rpop-sub";
+    sub.textContent = r.uploadBudgetMbps > 0
+        ? `Orden de eficacia · Límite subida: ${r.uploadBudgetMbps} Mbps · Swarm descarga al host`
+        : "Ordenado de más a menos efectivo · Bitrate dinámico según situación";
+    pop.appendChild(sub);
+
+    const irohD = r.irohDirect ?? 0;
+    const irohR = r.irohRelay ?? 0;
+    const tiers: Array<{
+        rank: number;
+        label: string;
+        desc: string;
+        state: "active" | "ready" | "off";
+        badge: string;
+    }> = [
+        {
+            rank: 1,
+            label: "iroh P2P Directo (QUIC)",
+            desc: "Método principal plugin a plugin · hole-punch + pacing",
+            state: irohD > 0 ? "active" : r.irohEnabled ? "ready" : "off",
+            badge: irohD > 0 ? `${irohD} viendo` : r.irohEnabled ? "Principal" : "Iniciando"
+        },
+        {
+            rank: 2,
+            label: "WebRTC Directo (str0m)",
+            desc: "Compatible con navegadores sin plugin",
+            state: r.direct > 0 ? "active" : "ready",
+            badge: r.direct > 0 ? `${r.direct} viendo` : "Disponible"
+        },
+        {
+            rank: 3,
+            label: "Puente P2P (Swarm)",
+            desc: "Un espectador sano reenvía a otros (0 subida extra)",
+            state: r.swarm > 0 || r.bridges.length > 0 ? "active" : "ready",
+            badge: r.swarm > 0
+                ? `${r.swarm} viendo`
+                : r.bridges.length > 0
+                    ? `${r.bridges.length} puente`
+                    : "Automático"
+        },
+        {
+            rank: 4,
+            label: "TURN UDP propio",
+            desc: "Atraviesa CGNAT manteniendo UDP",
+            state: r.turn > 0 ? "active" : r.turnConfigured ? "ready" : "off",
+            badge: r.turn > 0 ? `${r.turn} viendo` : r.turnConfigured ? "Disponible" : "No config."
+        },
+        {
+            rank: 5,
+            label: "Relay iroh (QUIC)",
+            desc: "Respaldo automático si el hole-punch iroh falla",
+            state: irohR > 0 ? "active" : r.irohEnabled ? "ready" : "off",
+            badge: irohR > 0 ? `${irohR} viendo` : r.irohEnabled ? "Automático" : "Iniciando"
+        },
+        {
+            rank: 6,
+            label: "Relay Cloudflare / SSH",
+            desc: "Túnel HTTPS/WSS para navegador (ajuste dinámico)",
+            state: (r.relayCf + r.relaySsh) > 0 ? "active" : r.tunnelProvider !== "none" ? "ready" : "off",
+            badge: r.relayCf > 0
+                ? `CF (${r.relayCf})`
+                : r.relaySsh > 0
+                    ? `SSH (${r.relaySsh})`
+                    : r.tunnelProvider === "cloudflare"
+                        ? "CF listo"
+                        : r.tunnelProvider === "localhost.run"
+                            ? "SSH listo"
+                            : state.tunnelError && /429/i.test(state.tunnelError)
+                                ? "Límite 429"
+                                : "Respaldo"
+        }
+    ];
+
+    const list = document.createElement("div");
+    list.className = "sse-rpop-list";
+    for (const t of tiers) {
+        const row = document.createElement("div");
+        row.className = `sse-rpop-row ${t.state}`;
+
+        const left = document.createElement("div");
+        left.className = "sse-rpop-row-left";
+        const dot = document.createElement("span");
+        dot.className = `sse-rpop-dot ${t.state}`;
+        const textWrap = document.createElement("div");
+        textWrap.className = "sse-rpop-row-text";
+        const nameEl = document.createElement("div");
+        nameEl.className = "sse-rpop-row-name";
+        nameEl.textContent = `${t.rank}. ${t.label}`;
+        const descEl = document.createElement("div");
+        descEl.className = "sse-rpop-row-desc";
+        descEl.textContent = t.desc;
+        textWrap.append(nameEl, descEl);
+        left.append(dot, textWrap);
+
+        const badgeEl = document.createElement("span");
+        badgeEl.className = `sse-rpop-badge ${t.state}`;
+        badgeEl.textContent = t.badge;
+
+        row.append(left, badgeEl);
+        list.appendChild(row);
+    }
+    pop.appendChild(list);
+
+    if (r.qualityCapReason || state.tunnelError) {
+        const note = document.createElement("div");
+        note.className = `sse-rpop-note${state.tunnelError && !r.qualityCapReason ? " error" : ""}`;
+        note.textContent = r.qualityCapReason
+            ? `Ajuste dinámico activo: ${r.qualityCapReason}`
+            : String(state.tunnelError || "");
+        pop.appendChild(note);
+    }
+
+    const viewersTitle = document.createElement("div");
+    viewersTitle.className = "sse-rpop-section";
+    viewersTitle.textContent = `Espectadores (${r.viewers.length})`;
+    pop.appendChild(viewersTitle);
+
+    if (r.viewers.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "sse-rpop-empty";
+        empty.textContent = "Aún no hay espectadores conectados.";
+        pop.appendChild(empty);
+    } else {
+        const vList = document.createElement("div");
+        vList.className = "sse-rpop-viewers";
+        for (const v of r.viewers) {
+            const vr = document.createElement("div");
+            vr.className = "sse-rpop-viewer";
+            const vn = document.createElement("span");
+            vn.className = "sse-rpop-viewer-name";
+            vn.textContent = v.parentName ? `${v.name} (vía ${v.parentName})` : v.name;
+            const vm = document.createElement("span");
+            vm.className = "sse-rpop-viewer-meta";
+            const rttPart = v.rttMs != null && v.rttMs > 0 ? ` · ${Math.round(v.rttMs)} ms` : "";
+            const lossPart = v.lossPct && v.lossPct > 0.2 ? ` · ${v.lossPct.toFixed(1)}%` : "";
+            const bridgeTag = v.childrenCount > 0 ? ` · Puente ×${v.childrenCount}` : "";
+            vm.textContent = `${formatModeLabel(v.mode)} · ${formatNatTierLabel(v.natTier)}${bridgeTag}${rttPart}${lossPart}`;
+            vr.append(vn, vm);
+            vList.appendChild(vr);
+        }
+        pop.appendChild(vList);
+    }
+}
+
+function toggleRoutingInfoPopover(anchor: HTMLElement) {
+    if (overlayInfoPopEl) {
+        closeRoutingInfoPopover();
+        return;
+    }
+    if (!activeShare) return;
+    closeActiveMenu();
+
+    const pop = document.createElement("div");
+    pop.className = "sse-routing-pop";
+    pop.addEventListener("mousedown", e => e.stopPropagation());
+    pop.addEventListener("click", e => e.stopPropagation());
+    renderRoutingInfoPopover(pop, activeShare);
+    document.body.appendChild(pop);
+
+    const rect = anchor.getBoundingClientRect();
+    const popW = 356;
+    const popH = Math.min(460, pop.offsetHeight || 380);
+    const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.right - popW));
+    const top = rect.top > popH + 16 ? rect.top - popH - 10 : Math.min(window.innerHeight - popH - 12, rect.bottom + 10);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+
+    overlayInfoPopEl = pop;
+    overlayInfoBtnEl?.classList.add("active");
+    overlayRoot?.classList.add("menu-open");
+
+    const onOutside = (ev: MouseEvent) => {
+        const target = ev.target as Node;
+        if (!pop.contains(target) && !anchor.contains(target) && !overlayInfoBtnEl?.contains(target) && !overlayRoutingEl?.contains(target)) {
+            closeRoutingInfoPopover();
+        }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") closeRoutingInfoPopover();
+    };
+    window.setTimeout(() => {
+        window.addEventListener("mousedown", onOutside, true);
+        window.addEventListener("keydown", onKey, true);
+    }, 0);
+    routingInfoCleanup = () => {
+        window.removeEventListener("mousedown", onOutside, true);
+        window.removeEventListener("keydown", onKey, true);
+    };
+}
+
 function updateOverlayStats() {
     if (!activeShare) return;
     const st = activeShare.stats;
     if (overlayResFpsEl) {
-        overlayResFpsEl.textContent = activeShare.starting ? "Iniciando…" : resolveViewerResFpsLabel(st);
+        overlayResFpsEl.textContent = activeShare.starting
+            ? "Iniciando…"
+            : activeShare.preparingLink
+                ? "Preparando enlace público…"
+                : resolveViewerResFpsLabel(st);
+    }
+    const routing = getEffectiveRoutingSummary(activeShare);
+    if (overlayRoutingEl) {
+        const badge = formatShortRouteBadge(routing, activeShare.starting);
+        overlayRoutingEl.textContent = badge.text;
+        overlayRoutingEl.className = `sse-pip-route-pill ${badge.tone}`;
+        overlayRoutingEl.title = "Ver detalles y orden de tipos de conexión";
+    }
+    if (overlayInfoPopEl) {
+        renderRoutingInfoPopover(overlayInfoPopEl, activeShare);
     }
     if (overlayViewersCountEl) {
         const count = Math.max(0, st?.viewers ?? 0);
@@ -954,26 +1294,182 @@ function updateOverlayStats() {
     }
     if (overlayWarnEl) {
         let warnText = "";
-        if (!activeShare.starting && st) {
+        let warnTitle = "";
+        let isError = false;
+        const localOnly = Boolean(activeShare.room?.watchUrl && isLocalOnlyUrl(activeShare.room.watchUrl));
+        if (!activeShare.starting && activeShare.tunnelError && !activeShare.preparingLink && localOnly) {
+            const err = activeShare.tunnelError;
+            isError = true;
+            if (/429|limit[oó]/i.test(err)) {
+                warnText = "Límite Cloudflare (429)";
+            } else if (/cloudflared/i.test(err)) {
+                warnText = "Error de cloudflared";
+            } else if (/dns/i.test(err)) {
+                warnText = "Error DNS del túnel";
+            } else if (/tard[oó]|tiempo/i.test(err)) {
+                warnText = "Túnel agotó el tiempo";
+            } else {
+                warnText = "Túnel público falló";
+            }
+            warnTitle = `${err} Pulsa el botón de enviar en la vista previa para reintentar.`;
+        } else if (!activeShare.starting && st) {
             const isCpuFallback = Boolean(
                 (!activeShare.nativeGpuMode) ||
                 (st.encoder && /openh264|libvpx|libaom|software|\bsw\b|\(cpu\)/i.test(st.encoder))
             );
             if (isCpuFallback) {
-                warnText = `⚠ Fallback CPU (${st.codec || "SW"})`;
+                warnText = `Fallback CPU (${st.codec || "SW"})`;
+                warnTitle = "La codificación por GPU no está activa; usando CPU (mayor consumo).";
+            } else if (st.qualityCapReason || routing.qualityCapReason) {
+                const reason = st.qualityCapReason || routing.qualityCapReason || "";
+                const effMbps = (routing.effectiveBitrateBps / 1_000_000).toFixed(1);
+                warnText = `Bitrate dinámico: ${effMbps} Mbps`;
+                warnTitle = reason;
             } else if (st.qualityLimit && st.qualityLimit !== "none") {
-                warnText = `⚠ Limitado: ${st.qualityLimit}`;
+                warnText = `Limitado: ${st.qualityLimit}`;
+                warnTitle = `La transmisión está limitada por: ${st.qualityLimit}`;
             } else if (st.fps > 0 && st.fps < configToProfile(currentConfig).fps * 0.72) {
-                warnText = `⚠ Rendimiento bajo (${st.fps} FPS)`;
+                warnText = `Rendimiento bajo (${st.fps} FPS)`;
+                warnTitle = "Los FPS reales están por debajo del objetivo configurado.";
             }
         }
         overlayWarnEl.textContent = warnText;
+        overlayWarnEl.title = warnTitle;
         overlayWarnEl.classList.toggle("visible", Boolean(warnText));
+        overlayWarnEl.classList.toggle("error", Boolean(warnText && isError));
     }
     if (overlayStatsEl) {
         overlayStatsEl.style.display = "none";
     }
+    updateOverlaySendBtnState();
     updateRichPresence(activeShare);
+}
+
+function updateOverlaySendBtnState() {
+    if (!overlaySendBtnEl) return;
+    const st = activeShare;
+    const isPending = Boolean(st?.pendingChatSend && st?.preparingLink);
+    const isFlash = Boolean(st?.inviteSentFlash);
+    const isPreparing = Boolean(st?.preparingLink);
+    const hasErr = Boolean(st?.tunnelError && !isPreparing && (!st?.room?.watchUrl || isLocalOnlyUrl(st.room.watchUrl)));
+    overlaySendBtnEl.classList.toggle("pending", isPending);
+    overlaySendBtnEl.classList.toggle("sent", isFlash);
+    overlaySendBtnEl.classList.toggle("error", hasErr);
+    overlaySendBtnEl.innerHTML = isFlash ? CHECK_ICON_SVG : SEND_CHAT_SVG;
+    overlaySendBtnEl.title = isPending
+        ? "Se enviará la tarjeta al chat en cuanto el túnel esté listo…"
+        : isFlash
+            ? "Tarjeta enviada al chat"
+            : hasErr
+                ? `${st!.tunnelError} (clic para reintentar)`
+                : isPreparing
+                    ? "Enviar tarjeta al chat (se enviará al estar listo el enlace público)"
+                    : "Enviar tarjeta al chat de la llamada";
+}
+
+async function sendCurrentInviteToChat(targetState?: ActiveShareState, overrideChannelId?: string | null): Promise<void> {
+    const st = targetState || activeShare;
+    if (!st || activeShare !== st) return;
+    if (st.starting || !st.room) {
+        showToast("Espera un instante a que inicie la transmisión.");
+        return;
+    }
+
+    const channelId = overrideChannelId || st.voiceChannelId || getCurrentChannel()?.id || null;
+    if (!channelId) {
+        showToast("Únete a una llamada o abre un canal de chat para enviar la tarjeta.");
+        return;
+    }
+
+    const customWatchBase = String(settings.store.customWatchBaseUrl || "").trim();
+    const preferTunnel = Boolean(settings.store.autoTunnel) && !customWatchBase && !String(settings.store.customSignalingUrl || "").trim();
+    if (preferTunnel && isLocalOnlyUrl(st.room.watchUrl)) {
+        const native = getNative();
+        // If we are actively polling a live tunnel startup, just queue the send cleanly
+        if (st.preparingLink && st.tunnelWaitTimer != null) {
+            st.pendingChatSend = true;
+            st.pendingChatChannelId = channelId;
+            updateOverlaySendBtnState();
+            showToast("Preparando enlace público… la tarjeta se enviará al chat en cuanto esté listo.");
+            return;
+        }
+        // Check live tunnel status / kick off a fresh attempt if cooldown expired (never get stuck!)
+        if (typeof native?.prewarmTunnel === "function") {
+            try {
+                const pw = await native.prewarmTunnel();
+                if (activeShare !== st) return;
+                const tun = pw?.tunnel;
+                if (tun?.publicUrl && !isLocalOnlyUrl(tun.publicUrl)) {
+                    const stRes = typeof native.getRoomStatus === "function" ? await native.getRoomStatus() : null;
+                    if (stRes?.room?.watchUrl && !isLocalOnlyUrl(stRes.room.watchUrl)) {
+                        st.room = stRes.room;
+                        st.tunnelError = null;
+                        st.preparingLink = false;
+                        updateOverlaySendBtnState();
+                        // Fall through to send immediately below!
+                    }
+                } else if (tun?.error && !tun.starting) {
+                    st.tunnelError = tun.error;
+                    st.preparingLink = false;
+                    st.pendingChatSend = false;
+                    st.pendingChatChannelId = null;
+                    updateOverlaySendBtnState();
+                    showToast(tun.error);
+                    return;
+                } else {
+                    st.tunnelError = null;
+                    st.pendingChatSend = true;
+                    st.pendingChatChannelId = channelId;
+                    const linkLabel = st.source?.kind === "screen"
+                        ? `Ver pantalla de ${st.hostName}`
+                        : `Ver ${st.sourceTitle}`;
+                    void publishInviteOrWaitForTunnel(
+                        st,
+                        startSeq,
+                        channelId,
+                        linkLabel,
+                        true,
+                        st.nativeGpuMode ? "En vivo • NVENC GPU" : "En vivo"
+                    );
+                    showToast("Reintentando túnel público… la tarjeta se enviará cuando esté listo.");
+                    return;
+                }
+            } catch {}
+        }
+        if (!st.room) return;
+        if (isLocalOnlyUrl(st.room.watchUrl)) {
+            const msg = st.tunnelError || "No se pudo obtener un enlace público (túnel no disponible).";
+            showToast(msg);
+            return;
+        }
+    }
+
+    if (!st.room) return;
+    const linkLabel = st.source?.kind === "screen"
+        ? `Ver pantalla de ${st.hostName}`
+        : `Ver ${st.sourceTitle}`;
+    const ok = await postFormattedInvite(channelId, linkLabel, st.room.watchUrl);
+    if (activeShare !== st) return;
+    st.pendingChatSend = false;
+    st.pendingChatChannelId = null;
+    if (!ok) {
+        updateOverlaySendBtnState();
+        showToast("No se pudo enviar la tarjeta al chat.");
+        return;
+    }
+    st.inviteSentFlash = true;
+    updateOverlaySendBtnState();
+    showToast("Tarjeta enviada al chat");
+    if (st.inviteFlashTimer != null) window.clearTimeout(st.inviteFlashTimer);
+    st.inviteFlashTimer = window.setTimeout(() => {
+        if (activeShare === st) {
+            st.inviteFlashTimer = null;
+            if (st.inviteSentFlash) {
+                st.inviteSentFlash = false;
+                updateOverlaySendBtnState();
+            }
+        }
+    }, 2200);
 }
 
 function applyPipGeometry(el: HTMLElement) {
@@ -1258,13 +1754,49 @@ function mountOverlay() {
 
     const bottomBar = document.createElement("div");
     bottomBar.className = "sse-pip-bottom";
+    const metaWrap = document.createElement("div");
+    metaWrap.className = "sse-pip-meta";
     const resFpsLabel = document.createElement("span");
     resFpsLabel.className = "sse-pip-label";
     resFpsLabel.textContent = activeShare.starting ? "Iniciando…" : resolveViewerResFpsLabel(activeShare.stats);
     overlayResFpsEl = resFpsLabel;
 
+    const routePill = document.createElement("button");
+    routePill.type = "button";
+    routePill.className = "sse-pip-route-pill idle";
+    routePill.textContent = activeShare.starting ? "Iniciando" : "Listo • P2P";
+    routePill.title = "Ver detalles y orden de tipos de conexión";
+    routePill.onclick = e => {
+        e.stopPropagation();
+        toggleRoutingInfoPopover(routePill);
+    };
+    overlayRoutingEl = routePill;
+    metaWrap.append(resFpsLabel, routePill);
+
     const actions = document.createElement("div");
     actions.className = "sse-pip-actions";
+
+    const infoBtn = document.createElement("button");
+    infoBtn.type = "button";
+    infoBtn.className = "sse-pip-action-btn";
+    infoBtn.title = "Tipos de conexión y estado del enrutamiento";
+    infoBtn.innerHTML = INFO_ICON_SVG;
+    infoBtn.onclick = e => {
+        e.stopPropagation();
+        toggleRoutingInfoPopover(infoBtn);
+    };
+    overlayInfoBtnEl = infoBtn;
+
+    const sendBtn = document.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "sse-pip-action-btn";
+    sendBtn.title = "Enviar tarjeta al chat de la llamada";
+    sendBtn.innerHTML = SEND_CHAT_SVG;
+    sendBtn.onclick = e => {
+        e.stopPropagation();
+        void sendCurrentInviteToChat();
+    };
+    overlaySendBtnEl = sendBtn;
 
     const gearBtn = document.createElement("button");
     gearBtn.type = "button";
@@ -1273,6 +1805,7 @@ function mountOverlay() {
     gearBtn.innerHTML = GEAR_ICON_SVG;
     gearBtn.onclick = e => {
         e.stopPropagation();
+        closeRoutingInfoPopover();
         openSettingsMenu(gearBtn, applyLiveConfigToActiveShare, {
             watchUrl: activeShare?.room?.watchUrl,
             localWatchUrl: buildLocalWatchUrl(activeShare?.room)
@@ -1289,8 +1822,8 @@ function mountOverlay() {
         void stopActiveShare();
     };
 
-    actions.append(gearBtn, stopBtn);
-    bottomBar.append(resFpsLabel, actions);
+    actions.append(infoBtn, sendBtn, gearBtn, stopBtn);
+    bottomBar.append(metaWrap, actions);
 
     for (const corner of ["nw", "ne", "sw", "se"] as const) {
         const handle = document.createElement("div");
@@ -1393,6 +1926,7 @@ function mountOverlay() {
 
 function unmountOverlay() {
     closeActiveMenu();
+    closeRoutingInfoPopover();
     if (nativePreviewCleanup) {
         nativePreviewCleanup();
         nativePreviewCleanup = null;
@@ -1410,13 +1944,17 @@ function unmountOverlay() {
     overlayViewersCountEl = null;
     overlayViewersPopEl = null;
     overlayWarnEl = null;
+    overlaySendBtnEl = null;
+    overlayRoutingEl = null;
+    overlayInfoBtnEl = null;
+    overlayInfoPopEl = null;
     if (overlayRoot) {
         overlayRoot.remove();
         overlayRoot = null;
     }
 }
 
-async function stopActiveShare(): Promise<void> {
+async function stopActiveShare(opts?: { rotateTunnel?: boolean }): Promise<void> {
     startSeq++;
     const prev = activeShare;
     activeShare = null;
@@ -1424,6 +1962,14 @@ async function stopActiveShare(): Promise<void> {
     syncVoiceCallButtonLiveState();
 
     if (prev) {
+        if (prev.inviteFlashTimer != null) {
+            window.clearTimeout(prev.inviteFlashTimer);
+            prev.inviteFlashTimer = null;
+        }
+        if (prev.tunnelWaitTimer != null) {
+            window.clearInterval(prev.tunnelWaitTimer);
+            prev.tunnelWaitTimer = null;
+        }
         if (prev.watchdogTimer !== null) {
             window.clearInterval(prev.watchdogTimer);
             prev.watchdogTimer = null;
@@ -1449,8 +1995,151 @@ async function stopActiveShare(): Promise<void> {
     if (native) {
         try { await native.stopNativeStream?.(); } catch {}
         try { await native.stopAudioLoopback(); } catch {}
-        try { await native.closeRoom(); } catch {}
+        try { await native.closeRoom({ rotateTunnel: opts?.rotateTunnel ?? false }); } catch {}
     }
+}
+
+async function publishInviteOrWaitForTunnel(
+    state: ActiveShareState,
+    mySeq: number,
+    channelId: string | null,
+    linkLabel: string,
+    preferTunnel: boolean,
+    liveStatus: string
+): Promise<void> {
+    const room = state.room;
+    if (!room) return;
+
+    const deliverIfRequested = async (finalUrl: string, failMsg?: string | null) => {
+        if (startSeq !== mySeq || activeShare !== state) return;
+        const targetChannel = state.pendingChatChannelId || channelId;
+        if (!state.pendingChatSend || !targetChannel) return;
+
+        if (failMsg) {
+            state.pendingChatSend = false;
+            state.pendingChatChannelId = null;
+            updateOverlaySendBtnState();
+            showToast(failMsg);
+            return;
+        }
+
+        const ok = await postFormattedInvite(targetChannel, linkLabel, finalUrl);
+        if (activeShare !== state) return;
+        state.pendingChatSend = false;
+        state.pendingChatChannelId = null;
+        if (!ok) {
+            updateOverlaySendBtnState();
+            showToast("No se pudo enviar la tarjeta al chat.");
+            return;
+        }
+        state.inviteSentFlash = true;
+        updateOverlaySendBtnState();
+        showToast("Tarjeta enviada al chat");
+        if (state.inviteFlashTimer != null) window.clearTimeout(state.inviteFlashTimer);
+        state.inviteFlashTimer = window.setTimeout(() => {
+            if (activeShare === state) {
+                state.inviteFlashTimer = null;
+                if (state.inviteSentFlash) {
+                    state.inviteSentFlash = false;
+                    updateOverlaySendBtnState();
+                }
+            }
+        }, 2200);
+    };
+
+    if (!preferTunnel || !isLocalOnlyUrl(room.watchUrl)) {
+        state.tunnelError = null;
+        state.preparingLink = false;
+        state.status = liveStatus;
+        updateOverlayStats();
+        await deliverIfRequested(room.watchUrl, null);
+        return;
+    }
+
+    // Cold-start path: stream is already live locally while the warm Quick Tunnel finishes DNS verification.
+    const native = getNative();
+    if (typeof native?.getRoomStatus !== "function") {
+        const msg = "No se pudo consultar el estado del túnel público.";
+        state.tunnelError = msg;
+        state.preparingLink = false;
+        updateOverlayStats();
+        await deliverIfRequested(room.watchUrl, msg);
+        return;
+    }
+
+    if (state.tunnelWaitTimer != null) {
+        window.clearInterval(state.tunnelWaitTimer);
+        state.tunnelWaitTimer = null;
+    }
+    state.tunnelError = null;
+    state.preparingLink = true;
+    state.status = `${liveStatus} • Preparando enlace…`;
+    updateOverlayStats();
+    logDiag("tunnel not warm yet; streaming locally while waiting for verified public URL");
+
+    const startedWait = Date.now();
+    const maxWaitMs = 45_000;
+    const poll = async () => {
+        if (startSeq !== mySeq || activeShare !== state) {
+            if (state.tunnelWaitTimer != null) {
+                window.clearInterval(state.tunnelWaitTimer);
+                state.tunnelWaitTimer = null;
+            }
+            return;
+        }
+        try {
+            const res = await native.getRoomStatus();
+            const updatedRoom = res?.room;
+            const tun = res?.tunnel;
+            if (updatedRoom?.watchUrl && !isLocalOnlyUrl(updatedRoom.watchUrl)) {
+                if (state.tunnelWaitTimer != null) {
+                    window.clearInterval(state.tunnelWaitTimer);
+                    state.tunnelWaitTimer = null;
+                }
+                state.room = updatedRoom;
+                state.tunnelError = null;
+                state.preparingLink = false;
+                state.status = liveStatus;
+                updateOverlayStats();
+                syncCallTileShareWidgets();
+                logDiag(`deferred public tunnel ready in ${Date.now() - startedWait}ms: ${String(updatedRoom.watchUrl).split("?")[0]}`);
+                await deliverIfRequested(updatedRoom.watchUrl, null);
+                return;
+            }
+            if (tun && !tun.starting && !tun.running && tun.error) {
+                if (state.tunnelWaitTimer != null) {
+                    window.clearInterval(state.tunnelWaitTimer);
+                    state.tunnelWaitTimer = null;
+                }
+                state.tunnelError = tun.error;
+                state.preparingLink = false;
+                state.status = `${liveStatus} • Solo LAN (túnel no disponible)`;
+                updateOverlayStats();
+                logDiag(`deferred public tunnel failed early: ${tun.error}`);
+                await deliverIfRequested(state.room?.watchUrl || room.watchUrl, tun.error);
+                return;
+            }
+        } catch {}
+
+        if (Date.now() - startedWait >= maxWaitMs) {
+            if (state.tunnelWaitTimer != null) {
+                window.clearInterval(state.tunnelWaitTimer);
+                state.tunnelWaitTimer = null;
+            }
+            const msg = "El túnel público tardó demasiado. Clic en enviar para reintentar.";
+            state.tunnelError = msg;
+            state.preparingLink = false;
+            state.status = `${liveStatus} • Solo LAN`;
+            updateOverlayStats();
+            logDiag("deferred public tunnel timed out after 45s");
+            await deliverIfRequested(state.room?.watchUrl || room.watchUrl, msg);
+        }
+    };
+
+    void poll();
+    state.tunnelWaitTimer = window.setInterval(() => {
+        void poll();
+    }, 800);
 }
 
 async function startShareFlow(
@@ -1465,7 +2154,7 @@ async function startShareFlow(
         return;
     }
 
-    await stopActiveShare();
+    await stopActiveShare({ rotateTunnel: false });
     const mySeq = ++startSeq;
 
     // Clamp target FPS cleanly to selected monitor's real refresh rate (prevents 120fps failure on 60Hz!)
@@ -1659,7 +2348,7 @@ async function startShareFlow(
                         const fallbackSource = source;
                         const fallbackDeviceId = deviceId;
                         const fallbackDeviceLabel = deviceLabel;
-                        await stopActiveShare();
+                        await stopActiveShare({ rotateTunnel: false });
                         void startShareFlow(fallbackSource, fallbackDeviceId, fallbackDeviceLabel, true);
                         return;
                     }
@@ -1675,7 +2364,9 @@ async function startShareFlow(
                         viewers: Number(st.viewers || 0),
                         viewerNames: Array.isArray(st.viewerNames) ? st.viewerNames : [],
                         linkType: forceTurnRelay ? "Relay TURN" : "P2P Directo",
-                        audioMode: "Opus 128k"
+                        audioMode: "Opus 128k",
+                        qualityCapReason: typeof st.qualityCapReason === "string" ? st.qualityCapReason : null,
+                        routing: st.routing && typeof st.routing === "object" ? st.routing : null
                     };
                     updateOverlayStats();
                 }
@@ -1688,18 +2379,19 @@ async function startShareFlow(
         syncVoiceCallButtonLiveState();
         syncCallTileShareWidgets();
 
-        // Only send the invite link once BOTH stream & tunnel are ready!
-        if (settings.store.postInviteToChat && channelId) {
-            const linkLabel = source?.kind === "screen"
-                ? `Ver pantalla de ${hostName}`
-                : `Ver ${shareTitle}`;
-            await postFormattedInvite(channelId, linkLabel, room.watchUrl);
-            if (isLocalOnlyUrl(room.watchUrl)) {
-                showToast("Aviso: el túnel público no arrancó; el enlace enviado es solo local/LAN.");
-            }
-        } else {
-            copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
-        }
+        // Stream & preview are already live locally (<1s): publish immediately if warm tunnel
+        // is ready, or wait in the background without blocking the host if still warming up.
+        const linkLabel = source?.kind === "screen"
+            ? `Ver pantalla de ${hostName}`
+            : `Ver ${shareTitle}`;
+        void publishInviteOrWaitForTunnel(
+            pendingState,
+            mySeq,
+            channelId,
+            linkLabel,
+            preferTunnel,
+            "En vivo • NVENC GPU"
+        );
         return;
     }
 
@@ -1797,17 +2489,17 @@ async function startShareFlow(
     syncVoiceCallButtonLiveState();
     syncCallTileShareWidgets();
 
-    if (settings.store.postInviteToChat && channelId) {
-        const linkLabel = source?.kind === "screen"
-            ? `Ver pantalla de ${hostName}`
-            : `Ver ${shareTitle}`;
-        await postFormattedInvite(channelId, linkLabel, room.watchUrl);
-        if (isLocalOnlyUrl(room.watchUrl)) {
-            showToast("Aviso: el túnel público no arrancó; el enlace enviado es solo local/LAN.");
-        }
-    } else {
-        copyWithToast(room.watchUrl, "Enlace copiado al portapapeles");
-    }
+    const fallbackLinkLabel = source?.kind === "screen"
+        ? `Ver pantalla de ${hostName}`
+        : `Ver ${shareTitle}`;
+    void publishInviteOrWaitForTunnel(
+        pendingState,
+        mySeq,
+        channelId,
+        fallbackLinkLabel,
+        preferTunnel,
+        "En vivo"
+    );
 }
 
 /* === 100% Pure-DOM Discord-Clone Picker Modal === */
@@ -2102,6 +2794,22 @@ function openEnhancedPickerModal() {
         return;
     }
 
+    const applySourcesResponse = (resp: any) => {
+        if (pickerModalRoot !== backdrop || !resp) return;
+        sources = resp.sources || [];
+        loopbackOk = Boolean(resp.processLoopbackSupported);
+        const maxHz = sources
+            .filter(s => s.kind === "screen" && s.refreshHz && s.refreshHz > 1)
+            .reduce((m, s) => Math.max(m, s.refreshHz || 0), 0);
+        if (maxHz > 0) {
+            detectedMaxRefreshHz = maxHz;
+            if (currentConfig.fps > maxHz) {
+                currentConfig.fps = maxHz >= 80 ? 80 : 60;
+            }
+        }
+    };
+
+    // Load cached sources instantaneously (stale-while-revalidate), then refresh fresh thumbnails in background!
     Promise.all([
         native.listCaptureSources(),
         navigator.mediaDevices.enumerateDevices().catch(() => []),
@@ -2111,22 +2819,10 @@ function openEnhancedPickerModal() {
     ])
         .then(([resp, mediaDevs, fw]: [any, MediaDeviceInfo[], any]) => {
             if (pickerModalRoot !== backdrop) return;
-            sources = resp?.sources || [];
-            loopbackOk = Boolean(resp?.processLoopbackSupported);
+            applySourcesResponse(resp);
             if (fw && typeof fw.supported === "boolean") {
                 firewallStatus = { supported: fw.supported, allowed: Boolean(fw.allowed) };
                 fwBanner.style.display = (firewallStatus.supported && !firewallStatus.allowed) ? "flex" : "none";
-            }
-
-            // Detect highest real monitor refresh rate to lock unsupported FPS options (e.g. 120fps on 60Hz!)
-            const maxHz = sources
-                .filter(s => s.kind === "screen" && s.refreshHz && s.refreshHz > 1)
-                .reduce((m, s) => Math.max(m, s.refreshHz || 0), 0);
-            if (maxHz > 0) {
-                detectedMaxRefreshHz = maxHz;
-                if (currentConfig.fps > maxHz) {
-                    currentConfig.fps = maxHz >= 80 ? 80 : 60;
-                }
             }
 
             devices = (mediaDevs || [])
@@ -2135,6 +2831,17 @@ function openEnhancedPickerModal() {
                     deviceId: d.deviceId,
                     label: d.label || `Dispositivo de vídeo ${i + 1}`
                 }));
+
+            // Silent background refresh only when the first response came from cache
+            if (resp?.cached && typeof native.listCaptureSources === "function") {
+                void native.listCaptureSources({ forceRefresh: true })
+                    .then(fresh => {
+                        if (pickerModalRoot !== backdrop || !fresh) return;
+                        applySourcesResponse(fresh);
+                        render();
+                    })
+                    .catch(() => {});
+            }
         })
         .catch((e: any) => {
             if (pickerModalRoot === backdrop) {
@@ -2193,6 +2900,12 @@ function injectVoiceCallBarButton() {
         btn.className = `sse-voice-bar-btn${activeShare ? " live" : ""}`;
         btn.setAttribute("aria-label", "Enhanced");
         btn.innerHTML = `${SHARE_MONITOR_CUTOUT_SVG}<span class="sse-live-dot" style="display:${activeShare ? "block" : "none"}"></span>`;
+        btn.onmouseenter = () => {
+            const n = getNative();
+            if (n && typeof n.listCaptureSources === "function") {
+                void n.listCaptureSources().catch(() => {});
+            }
+        };
         btn.onclick = e => {
             e.preventDefault();
             e.stopPropagation();
@@ -2261,6 +2974,8 @@ let inCallViewerRoot: HTMLElement | null = null;
 let inCallViewerUrl: string | null = null;
 let inCallViewerTile: HTMLElement | null = null;
 let inCallViewerExpanded = false;
+let activeIrohWatchSessionId: string | null = null;
+let irohOpenSeq = 0;
 const ownedClipSessions = new Set<string>();
 let inCallViewerKeyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let viewerDiagMsgHandler: ((ev: MessageEvent) => void) | null = null;
@@ -2303,6 +3018,15 @@ function checkRoomAlive(watchUrl: string): boolean {
 
     const next: LiveCacheEntry = { alive: entry?.alive ?? false, checkedAt: now, pending: true };
     roomLiveCache.set(watchUrl, next);
+    if (roomLiveCache.size > 100) {
+        const pruneCutoff = now - 60_000;
+        for (const [k, v] of roomLiveCache) {
+            if (roomLiveCache.size <= 64) break;
+            if (!v.pending && (!v.alive || v.checkedAt < pruneCutoff) && k !== inCallViewerUrl) {
+                roomLiveCache.delete(k);
+            }
+        }
+    }
 
     void (async () => {
         let alive = false;
@@ -2390,6 +3114,15 @@ function toggleInCallViewerExpand() {
 }
 
 function closeInCallViewer() {
+    irohOpenSeq++;
+    if (activeIrohWatchSessionId) {
+        const sid = activeIrohWatchSessionId;
+        activeIrohWatchSessionId = null;
+        const native = getNative();
+        if (typeof native?.stopIrohWatch === "function") {
+            void native.stopIrohWatch(sid).catch(() => {});
+        }
+    }
     if (inCallViewerKeyHandler) {
         window.removeEventListener("keydown", inCallViewerKeyHandler, true);
         inCallViewerKeyHandler = null;
@@ -2493,7 +3226,6 @@ function openInCallViewer(
 
     const iframe = document.createElement("iframe");
     iframe.className = "sse-incall-iframe";
-    iframe.src = buildEmbedWatchUrl(watchUrl);
     iframe.setAttribute("allow", "autoplay; fullscreen; display-capture; microphone");
     iframe.setAttribute("referrerpolicy", "no-referrer");
 
@@ -2511,6 +3243,38 @@ function openInCallViewer(
     inCallViewerUrl = watchUrl;
     inCallViewerTile = targetTile;
     inCallViewerExpanded = false;
+
+    const myOpenSeq = ++irohOpenSeq;
+    const native = getNative();
+    const baseEmbed = buildEmbedWatchUrl(watchUrl);
+    if (typeof native?.startIrohWatch === "function") {
+        const me = UserStore.getCurrentUser();
+        const myName = me?.globalName || me?.username || "Espectador";
+        void native.startIrohWatch(watchUrl, myName)
+            .then(res => {
+                if (irohOpenSeq !== myOpenSeq || inCallViewerRoot !== viewer) {
+                    if (res?.sessionId) void native.stopIrohWatch?.(res.sessionId).catch(() => {});
+                    return;
+                }
+                if (res?.ok && res.wsUrl && res.sessionId) {
+                    activeIrohWatchSessionId = res.sessionId;
+                    const u = new URL(baseEmbed);
+                    u.searchParams.set("irohWs", res.wsUrl);
+                    logDiag(`iroh watch connected mode=${res.mode || "?"} rtt=${res.rttMs ?? "-"}ms`);
+                    iframe.src = u.toString();
+                } else {
+                    logDiag(`iroh watch unavailable (${res?.error || "unknown"}); falling back to WebRTC`);
+                    iframe.src = baseEmbed;
+                }
+            })
+            .catch(err => {
+                if (irohOpenSeq !== myOpenSeq || inCallViewerRoot !== viewer) return;
+                logDiag(`iroh watch error (${err?.message || err}); falling back to WebRTC`);
+                iframe.src = baseEmbed;
+            });
+    } else {
+        iframe.src = baseEmbed;
+    }
 
     inCallViewerKeyHandler = ev => {
         if (ev.key === "Escape") {
@@ -2986,6 +3750,22 @@ export default definePlugin({
             window.addEventListener("message", viewerDiagMsgHandler);
         }
         logDiag("Plugin started");
+        // Pre-warm a verified Cloudflare Quick Tunnel in the background so the first share starts in <1s.
+        if (prewarmStartTimer !== null) {
+            window.clearTimeout(prewarmStartTimer);
+        }
+        prewarmStartTimer = window.setTimeout(() => {
+            prewarmStartTimer = null;
+            const shouldPrewarm =
+                Boolean(settings.store.autoTunnel) &&
+                !String(settings.store.customWatchBaseUrl || "").trim() &&
+                !String(settings.store.customSignalingUrl || "").trim();
+            if (!shouldPrewarm) return;
+            const native = getNative();
+            if (typeof native?.prewarmTunnel === "function") {
+                void native.prewarmTunnel().catch(() => {});
+            }
+        }, 1200);
         console.log("[ScreenShareEnhanced] Botón dorado Enhanced activo.");
     },
 
@@ -3001,6 +3781,10 @@ export default definePlugin({
         if (liveCheckTimer !== null) {
             window.clearInterval(liveCheckTimer);
             liveCheckTimer = null;
+        }
+        if (prewarmStartTimer !== null) {
+            window.clearTimeout(prewarmStartTimer);
+            prewarmStartTimer = null;
         }
         if (domSyncTimer !== null) {
             window.clearTimeout(domSyncTimer);

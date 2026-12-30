@@ -11,11 +11,17 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: #000; color: #f2f4f8; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; height: 100vh; overflow: hidden; display: flex; align-items: center; justify-content: center; user-select: none; }
-  video, canvas { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+  .stage { position: relative; width: 100%; height: 100%; transform-origin: 0 0; touch-action: none; }
+  .stage.zoomed { cursor: grab; will-change: transform; }
+  .stage.panning { cursor: grabbing; will-change: transform; }
+  video, canvas { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; pointer-events: none; }
   canvas { display: none; }
   /* Hover-only minimalist translucent glass controls — zero clutter, zero emojis */
   .bar { position: fixed; top: 8px; left: 8px; right: 8px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 8px; opacity: 0; transition: opacity 0.18s ease; z-index: 10; }
-  body:hover .bar, body.show-status .bar, body.hud-open .bar, body.clip-menu-open .bar { opacity: 1; }
+  body:hover .bar, body.show-status .bar, body.hud-open .bar, body.clip-menu-open .bar, body.zoomed .bar { opacity: 1; }
+  .zoom-badge { pointer-events: auto; display: none; align-items: center; gap: 4px; height: 28px; padding: 0 9px; border-radius: 8px; background: rgba(10, 12, 18, .58); backdrop-filter: blur(18px) saturate(145%); -webkit-backdrop-filter: blur(18px) saturate(145%); border: 1px solid rgba(245,197,66,.42); color: #ffe08a; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; cursor: pointer; transition: background 0.15s ease, color 0.15s ease; box-shadow: 0 4px 14px rgba(0,0,0,.28); }
+  body.zoomed .zoom-badge { display: inline-flex; }
+  .zoom-badge:hover { background: rgba(245, 197, 66, .88); color: #161105; border-color: rgba(245,197,66,.95); }
   .bar-actions { display: flex; align-items: center; gap: 6px; pointer-events: none; flex-shrink: 0; }
   .pill { pointer-events: none; background: rgba(10, 12, 18, .54); backdrop-filter: blur(18px) saturate(145%); -webkit-backdrop-filter: blur(18px) saturate(145%); border: 1px solid rgba(255,255,255,.10); border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 600; display: flex; align-items: center; gap: 7px; color: rgba(242,244,248,.92); max-width: calc(100% - 76px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 4px 16px rgba(0,0,0,.28); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
@@ -54,11 +60,14 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
 </style>
 </head>
 <body class="show-status">
-  <video id="v" autoplay playsinline></video>
-  <canvas id="c"></canvas>
+  <div id="stage" class="stage">
+    <video id="v" autoplay playsinline></video>
+    <canvas id="c"></canvas>
+  </div>
   <div class="bar">
     <div class="pill"><span id="dot" class="dot"></span><span id="status">Conectando…</span></div>
     <div class="bar-actions">
+      <button id="zoomBadge" class="zoom-badge" title="Restablecer zoom (0 o doble clic)" aria-label="Restablecer zoom">1.0×</button>
       <button id="clipBtn" class="icon-btn" title="Clips instantáneos (clic: guardar / clic derecho: opciones)" aria-label="Clips">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="6" cy="6" r="3"></circle>
@@ -100,6 +109,8 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
   const token = qs.get("token") || "";
   const name = qs.get("name") || "Espectador";
   const strictP2p = qs.get("mode") === "p2p";
+  const stage = document.getElementById("stage");
+  const zoomBadge = document.getElementById("zoomBadge");
   const video = document.getElementById("v");
   const canvas = document.getElementById("c");
   const ctx = canvas.getContext("2d");
@@ -1048,10 +1059,163 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
       }
     };
   }
-  window.addEventListener("beforeunload", () => {
+  // ---------- Discord-Native-Style Cursor-Centered Scroll Zoom & Pan ----------
+  const ZOOM_MIN = 1;
+  const ZOOM_MAX = 4;
+  let zoomScale = 1;
+  let panX = 0;
+  let panY = 0;
+  let isPanning = false;
+  let panMoved = false;
+  let suppressClickOnce = false;
+  let panPointerId = null;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOriginX = 0;
+  let panOriginY = 0;
+
+  function clampPan() {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    if (zoomScale <= 1.001) {
+      zoomScale = 1;
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    // Clamp strictly so the viewport stays filled by the zoomed stage (never pans off to black void)
+    const minX = w - w * zoomScale;
+    const minY = h - h * zoomScale;
+    panX = Math.max(minX, Math.min(0, panX));
+    panY = Math.max(minY, Math.min(0, panY));
+  }
+
+  function applyZoomTransform() {
+    clampPan();
+    const zoomed = zoomScale > 1.001;
+    if (stage) {
+      stage.style.transform = zoomed ? `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${zoomScale.toFixed(3)})` : "";
+      stage.classList.toggle("zoomed", zoomed);
+      stage.classList.toggle("panning", zoomed && isPanning);
+    }
+    document.body.classList.toggle("zoomed", zoomed);
+    if (zoomBadge && zoomed) {
+      zoomBadge.textContent = `${zoomScale.toFixed(1)}×`;
+    }
+  }
+
+  function resetZoom() {
+    zoomScale = 1;
+    panX = 0;
+    panY = 0;
+    isPanning = false;
+    applyZoomTransform();
+  }
+
+  if (zoomBadge) {
+    zoomBadge.onclick = (e) => {
+      e.stopPropagation();
+      resetZoom();
+    };
+  }
+
+  document.addEventListener("wheel", (e) => {
+    if (e.target && e.target.closest && e.target.closest("#hud, #clipMenu")) return;
+    if (roomClosed) return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+    const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoomScale * factor));
+    const snapped = next < 1.03 ? 1 : next;
+    if (Math.abs(snapped - zoomScale) < 0.001) return;
+    // Keep the exact pixel under the cursor stationary while zooming
+    const mx = e.clientX;
+    const my = e.clientY;
+    const worldX = (mx - panX) / zoomScale;
+    const worldY = (my - panY) / zoomScale;
+    zoomScale = snapped;
+    panX = mx - worldX * zoomScale;
+    panY = my - worldY * zoomScale;
+    applyZoomTransform();
+  }, { passive: false });
+
+  if (stage) {
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || zoomScale <= 1.001) return;
+      isPanning = true;
+      panMoved = false;
+      panPointerId = e.pointerId;
+      panStartX = e.clientX;
+      panStartY = e.clientY;
+      panOriginX = panX;
+      panOriginY = panY;
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+      stage.classList.add("panning");
+    });
+    stage.addEventListener("pointermove", (e) => {
+      if (!isPanning || e.pointerId !== panPointerId) return;
+      const dx = e.clientX - panStartX;
+      const dy = e.clientY - panStartY;
+      if (!panMoved && Math.hypot(dx, dy) > 4) panMoved = true;
+      panX = panOriginX + dx;
+      panY = panOriginY + dy;
+      applyZoomTransform();
+    });
+    const endPan = (e) => {
+      if (!isPanning || (panPointerId !== null && e.pointerId !== panPointerId)) return;
+      if (panMoved) suppressClickOnce = true;
+      isPanning = false;
+      panPointerId = null;
+      stage.classList.remove("panning");
+      try { stage.releasePointerCapture(e.pointerId); } catch {}
+    };
+    stage.addEventListener("pointerup", endPan);
+    stage.addEventListener("pointercancel", endPan);
+    stage.addEventListener("dblclick", (e) => {
+      if (zoomScale > 1.001) {
+        e.stopPropagation();
+        resetZoom();
+      }
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (zoomScale > 1.001) applyZoomTransform();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "0" && zoomScale > 1.001 && !(e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA"))) {
+      resetZoom();
+    }
+  });
+
+  function cleanupSessionResources() {
+    cleanupRescuePc();
+    if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+    if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     stopWebmRecorder();
     resetClipDiskState();
-  });
+    if (decoder) { try { if (decoder.state !== "closed") decoder.close(); } catch {} decoder = null; }
+    if (relayOpusDec) { try { if (relayOpusDec.state !== "closed") relayOpusDec.close(); } catch {} relayOpusDec = null; }
+    if (relayAudioCtx) { try { relayAudioCtx.close(); } catch {} relayAudioCtx = null; relayAudioDest = null; }
+    if (relayOutStream) {
+      try { relayOutStream.getTracks().forEach(t => t.stop()); } catch {}
+      relayOutStream = null;
+    }
+    if (pc) { try { pc.close(); } catch {} pc = null; }
+    for (const cpc of childPcs.values()) { try { cpc.close(); } catch {} }
+    childPcs.clear();
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) {
+      try { ws.close(); } catch {}
+    }
+  }
+
+  const onPageUnload = () => {
+    roomClosed = true;
+    cleanupSessionResources();
+  };
+  window.addEventListener("beforeunload", onPageUnload);
+  window.addEventListener("pagehide", onPageUnload);
 
   hudBtn.onclick = (e) => {
     e.stopPropagation();
@@ -1059,7 +1223,11 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     document.body.classList.toggle("hud-open", open);
   };
   document.addEventListener("click", (e) => {
-    if (e.target && e.target.closest && (e.target.closest("#hud") || e.target.closest("#hudBtn") || e.target.closest("#clipBtn") || e.target.closest("#clipMenu"))) return;
+    if (suppressClickOnce) {
+      suppressClickOnce = false;
+      return;
+    }
+    if (e.target && e.target.closest && (e.target.closest("#hud") || e.target.closest("#hudBtn") || e.target.closest("#clipBtn") || e.target.closest("#clipMenu") || e.target.closest("#zoomBadge"))) return;
     if (clipMenu && clipMenu.classList.contains("open")) {
       clipMenu.classList.remove("open");
       document.body.classList.remove("clip-menu-open");
@@ -1131,6 +1299,7 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
   let relayAudioMode = "none";
   let roomClosed = false;
   let wsRetries = 0;
+  let wsReconnectTimer = null;
   let lastSwarmReportTs = 0;
   let relayDecodeErrors = 0;
   let relayBytes = 0;
@@ -1144,9 +1313,24 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
   let lastSnapshotText = "";
   let lastDiagReportTs = 0;
   let reportedFirstFrame = false;
+  let irohMode = false;
+  let irohPathMode = "iroh-direct";
+  let irohRttMs = null;
+  let irohWs = null;
+  const rawIrohWs = qs.get("irohWs") || "";
+  const irohWsUrl = /^ws:\/\/127\.0\.0\.1:\d+\/api\/iroh\/watch\/ws\?/i.test(rawIrohWs) ? rawIrohWs : "";
   let streamReadySent = false;
   let swarmParentId = null;
   let swarmDepth = 0;
+  let hasPublicSrflx = false;
+  let hasGlobalIpv6 = false;
+  let waitingBridgeDecision = false;
+  let bridgeDecisionTimer = null;
+  let rescuePc = null;
+  let rescueBridgeId = null;
+  let rescuePendingCands = [];
+  let rescueStream = null;
+  let rescueCheckTimer = null;
   const childPcs = new Map();
   let relayOutStream = null;
   let ICE_CFG = {
@@ -1228,9 +1412,141 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     return "avc1.4d0032";
   }
 
+  function cleanupRescuePc() {
+    if (rescueCheckTimer) { clearInterval(rescueCheckTimer); rescueCheckTimer = null; }
+    if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+    waitingBridgeDecision = false;
+    rescuePendingCands = [];
+    rescueBridgeId = null;
+    rescueStream = null;
+    if (rescuePc) { try { rescuePc.close(); } catch {} rescuePc = null; }
+  }
+
+  function detectLocalNatTier() {
+    if (relayMode) return 2;
+    if (hasPublicSrflx || hasGlobalIpv6) return 0;
+    if (pc && (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed")) return 1;
+    return 2;
+  }
+
+  function inspectCandidateForNat(str) {
+    if (!str) return;
+    // Extract IP from SDP candidate line: candidate:<f> <c> <proto> <prio> <ip> <port> typ <type>
+    const m = str.match(/candidate:\S+\s+\d+\s+\S+\s+\d+\s+(\S+)\s+\d+\s+typ\s+(\S+)/i);
+    if (!m) return;
+    const ip = m[1];
+    const typ = m[2].toLowerCase();
+    if (ip.includes(":")) {
+      const low = ip.toLowerCase();
+      const isPrivateV6 = low.startsWith("fe80:") || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("2001:0:") || low.startsWith("2001:0000:") || low.startsWith("2002:") || low === "::1";
+      if (!isPrivateV6 && !ip.includes(".")) hasGlobalIpv6 = true;
+    } else if (typ === "srflx") {
+      const parts = ip.split(".").map(Number);
+      if (parts.length === 4 && parts.every(n => Number.isFinite(n))) {
+        const [a, b] = parts;
+        const isPriv = a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+        if (!isPriv) hasPublicSrflx = true;
+      }
+    }
+  }
+
+  function requestBridgeOrRelay(reason) {
+    if (relayMode || waitingBridgeDecision || strictP2p) return;
+    if (!swarmParentId && ws && ws.readyState === 1) {
+      waitingBridgeDecision = true;
+      setStatus(`${hostLabel} • Buscando puente P2P…`);
+      ws.send(JSON.stringify({ type: "direct-failed", reason: reason || "auto" }));
+      if (bridgeDecisionTimer) clearTimeout(bridgeDecisionTimer);
+      bridgeDecisionTimer = setTimeout(() => {
+        if (waitingBridgeDecision && !relayMode) {
+          waitingBridgeDecision = false;
+          activateRelayFallback(reason || "no-bridge-timeout");
+        }
+      }, 6500);
+      return;
+    }
+    activateRelayFallback(reason);
+  }
+
+  async function startBackgroundRescueFromBridge(bridgeId, sdp) {
+    cleanupRescuePc();
+    rescueBridgeId = bridgeId;
+    rescueStream = new MediaStream();
+    const rpc = new RTCPeerConnection(ICE_CFG);
+    rescuePc = rpc;
+    rpc.ontrack = ev => {
+      if (ev.track && !rescueStream.getTracks().some(t => t.id === ev.track.id)) {
+        rescueStream.addTrack(ev.track);
+      }
+    };
+    rpc.onicecandidate = ev => {
+      if (ev.candidate && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "swarm-ice", to: bridgeId, candidate: ev.candidate }));
+      }
+    };
+    rpc.oniceconnectionstatechange = () => {
+      if (rpc.iceConnectionState === "failed" || rpc.iceConnectionState === "closed") {
+        if (rescuePc === rpc) cleanupRescuePc();
+      }
+    };
+    try {
+      await rpc.setRemoteDescription(sdp);
+      for (const c of rescuePendingCands.splice(0)) await rpc.addIceCandidate(c).catch(() => {});
+      const ans = await rpc.createAnswer();
+      await rpc.setLocalDescription(ans);
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "swarm-answer", to: bridgeId, sdp: rpc.localDescription }));
+      }
+      const startedAt = Date.now();
+      rescueCheckTimer = setInterval(async () => {
+        if (rescuePc !== rpc) return;
+        if (Date.now() - startedAt > 9000) {
+          cleanupRescuePc();
+          return;
+        }
+        try {
+          const rep = await rpc.getStats();
+          let okFrames = 0;
+          rep.forEach(s => { if (s.type === "inbound-rtp" && s.kind === "video") okFrames = s.framesDecoded || 0; });
+          if (okFrames > 0 || (rpc.iceConnectionState === "connected" && rescueStream.getVideoTracks().length > 0)) {
+            // Seamless zero-cut promotion from Relay -> Swarm bridge!
+            clearInterval(rescueCheckTimer);
+            rescueCheckTimer = null;
+            const promotedBridge = bridgeId;
+            const promotedStream = rescueStream;
+            rescuePc = null;
+            rescueBridgeId = null;
+            rescueStream = null;
+            relayMode = false;
+            swarmParentId = promotedBridge;
+            pc = rpc;
+            remoteStream = promotedStream;
+            video.srcObject = remoteStream;
+            video.style.display = "block";
+            canvas.style.display = "none";
+            video.play().catch(() => { video.muted = true; video.play().catch(() => {}); });
+            if (decoder) { try { if (decoder.state !== "closed") decoder.close(); } catch {} decoder = null; }
+            if (relayOpusDec) { try { if (relayOpusDec.state !== "closed") relayOpusDec.close(); } catch {} relayOpusDec = null; }
+            if (relayAudioCtx) { try { relayAudioCtx.close(); } catch {} relayAudioCtx = null; relayAudioDest = null; }
+            if (ws && ws.readyState === 1) {
+              ws.send(JSON.stringify({ type: "relay-stop", bridgeId: promotedBridge }));
+            }
+            setStatus(`${hostLabel} • En vivo (Puente P2P)`, "ok");
+            markStreamReadyOnce();
+            maybeStartClipRecorder();
+          }
+        } catch {}
+      }, 450);
+    } catch {
+      if (rescuePc === rpc) cleanupRescuePc();
+    }
+  }
+
   function activateRelayFallback(reason) {
     if (relayMode) return;
     if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
+    if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+    waitingBridgeDecision = false;
     if (!("VideoDecoder" in window)) {
       lastError = "WebCodecs (VideoDecoder) no soportado en este navegador.";
       setStatus("Sin WebCodecs para Relay", "err");
@@ -1408,7 +1724,12 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           frame.close();
           relayFrames++;
           if (relayFrames === 1) {
-            setStatus(`${hostLabel} • En vivo (Relay)`, "ok");
+            setStatus(
+              irohMode
+                ? `${hostLabel} • En vivo (${irohPathMode === "iroh-direct" ? "iroh P2P" : "iroh Relay"})`
+                : `${hostLabel} • En vivo (Relay)`,
+              "ok"
+            );
             markStreamReadyOnce();
           }
         },
@@ -1461,14 +1782,13 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     } catch {}
   }
 
-  function bindCopyDiagBtn() {
-    const btn = document.getElementById("sseCopyDiag");
-    if (!btn) return;
-    btn.onclick = (e) => {
+  const copyDiagBtn = document.getElementById("sseCopyDiag");
+  if (copyDiagBtn) {
+    copyDiagBtn.onclick = (e) => {
       e.stopPropagation();
       navigator.clipboard?.writeText(lastSnapshotText).then(() => {
-        btn.textContent = "Diagnóstico copiado";
-        setTimeout(() => { btn.textContent = "Copiar diagnóstico"; }, 1800);
+        copyDiagBtn.textContent = "Diagnóstico copiado";
+        setTimeout(() => { copyDiagBtn.textContent = "Copiar diagnóstico"; }, 1800);
       }).catch(() => {});
     };
   }
@@ -1509,7 +1829,9 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     };
     pc.onicecandidate = (ev) => {
       if (ev.candidate && ws && ws.readyState === 1) {
-        countCand(locCands, ev.candidate.candidate || "");
+        const cStr = ev.candidate.candidate || "";
+        countCand(locCands, cStr);
+        inspectCandidateForNat(cStr);
         if (swarmParentId) ws.send(JSON.stringify({ type: "swarm-ice", to: swarmParentId, candidate: ev.candidate }));
         else if (hostId) ws.send(JSON.stringify({ type: "ice-candidate", to: hostId, candidate: ev.candidate }));
       }
@@ -1519,13 +1841,15 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
       const ist = pc.iceConnectionState;
       if (ist === "connected" || ist === "completed") {
         if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
-        setStatus(swarmParentId ? `${hostLabel} • En vivo (Swarm)` : `${hostLabel} • En vivo`, "ok");
+        if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+        waitingBridgeDecision = false;
+        setStatus(swarmParentId ? `${hostLabel} • En vivo (Puente P2P)` : `${hostLabel} • En vivo`, "ok");
         markStreamReadyOnce();
         maybeStartClipRecorder();
       } else if (ist === "checking") {
         setStatus(`${hostLabel} • Conectando P2P…`);
       } else if (ist === "failed") {
-        if (!strictP2p) activateRelayFallback("ice-failed");
+        if (!strictP2p) requestBridgeOrRelay("ice-failed");
         else setStatus(`${hostLabel} • P2P falló`, "err");
       } else if (ist === "disconnected") {
         setStatus(`${hostLabel} • Reconectando P2P…`, "err");
@@ -1536,11 +1860,13 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
       const st = pc.connectionState;
       if (st === "connected") {
         if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
-        setStatus(swarmParentId ? `${hostLabel} • En vivo (Swarm)` : `${hostLabel} • En vivo`, "ok");
+        if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+        waitingBridgeDecision = false;
+        setStatus(swarmParentId ? `${hostLabel} • En vivo (Puente P2P)` : `${hostLabel} • En vivo`, "ok");
         markStreamReadyOnce();
         maybeStartClipRecorder();
       } else if (st === "failed" && !strictP2p) {
-        activateRelayFallback("conn-failed");
+        requestBridgeOrRelay("conn-failed");
       }
     };
     return pc;
@@ -1603,7 +1929,6 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           formatClipHudLine() +
           (lastError ? `<div class="err"><span class="muted">Error:</span> ${lastError}</div>` : "") +
           (relayRxPkts === 0 && (h.packetsSent === 0) ? `<div class="warn">Host envía 0 frames (posible bloqueo de captura WGC o fullscreen exclusivo).</div>` : "");
-        bindCopyDiagBtn();
         return;
       }
       if (!pc) return;
@@ -1665,7 +1990,8 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
               type: "swarm-stats",
               rttMs: rttMsVal,
               lossPct,
-              canRelay: !relayMode
+              canRelay: !relayMode,
+              natTier: detectLocalNatTier()
             }));
           } catch {}
         }
@@ -1680,7 +2006,6 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           `<div><span class="muted">RTT / Loss:</span> ${rtt} / ${loss} pkts</div>` +
           formatClipHudLine() +
           (lastError ? `<div class="err"><span class="muted">Error:</span> ${lastError}</div>` : "");
-        bindCopyDiagBtn();
       } catch {}
     }, 1000);
   }
@@ -1734,9 +2059,27 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           }
           const h = (msg.peers || []).find(p => p.role === "host");
           if (h) hostId = h.peerId;
+        } else if (msg.type === "bridge-trying" && msg.parentPeerId) {
+          waitingBridgeDecision = true;
+          swarmParentId = msg.parentPeerId;
+          swarmDepth = msg.swarmDepth || 1;
+          setStatus(`${hostLabel} • Conectando vía puente P2P…`);
+        } else if (msg.type === "no-bridge") {
+          if (waitingBridgeDecision && !relayMode) {
+            waitingBridgeDecision = false;
+            if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+            activateRelayFallback("no-bridge");
+          }
         } else if (msg.type === "swarm-add-child" && msg.childId) {
           addSwarmChild(msg.childId);
         } else if (msg.type === "swarm-offer" && msg.from && msg.sdp) {
+          if (relayMode) {
+            // Zero-cut background rescue: keep Relay playing until P2P bridge decodes real frames!
+            startBackgroundRescueFromBridge(msg.from, msg.sdp);
+            return;
+          }
+          if (bridgeDecisionTimer) { clearTimeout(bridgeDecisionTimer); bridgeDecisionTimer = null; }
+          waitingBridgeDecision = false;
           swarmParentId = msg.from;
           const p = makePc();
           remCands = { host: 0, srflx: 0, relay: 0 };
@@ -1753,6 +2096,9 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           const cpc = childPcs.get(msg.from);
           if (cpc && cpc.remoteDescription && cpc.remoteDescription.type) {
             await cpc.addIceCandidate(msg.candidate).catch(() => {});
+          } else if (rescuePc && rescueBridgeId === msg.from) {
+            if (rescuePc.remoteDescription && rescuePc.remoteDescription.type) await rescuePc.addIceCandidate(msg.candidate).catch(() => {});
+            else rescuePendingCands.push(msg.candidate);
           } else if (swarmParentId === msg.from && pc) {
             countCand(remCands, msg.candidate.candidate || "");
             if (pc.remoteDescription && pc.remoteDescription.type) await pc.addIceCandidate(msg.candidate).catch(() => {});
@@ -1781,7 +2127,7 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           if (relayWatchdog) clearTimeout(relayWatchdog);
           relayWatchdog = setTimeout(() => {
             if (!strictP2p && !relayMode && (!pc || (pc.iceConnectionState !== "connected" && pc.iceConnectionState !== "completed"))) {
-              activateRelayFallback("ice-timeout-7s");
+              requestBridgeOrRelay("ice-timeout-7s");
             }
           }, 7000);
         } else if (msg.type === "ice-candidate" && pc && msg.candidate) {
@@ -1790,12 +2136,9 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
           else pendingCandidates.push(msg.candidate);
         } else if (msg.type === "room-closed") {
           roomClosed = true;
-          stopWebmRecorder();
-          resetClipDiskState();
+          resetZoom();
+          cleanupSessionResources();
           setStatus(msg.reason || "Transmisión finalizada", "err");
-          if (pc) pc.close();
-          for (const cpc of childPcs.values()) { try { cpc.close(); } catch {} }
-          childPcs.clear();
           try {
             if (window.parent && window.parent !== window) {
               window.parent.postMessage({ type: "sse-stream-ended", host: hostLabel, reason: msg.reason || "closed" }, "*");
@@ -1809,6 +2152,8 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     };
     ws.onerror = () => { lastError = "Error WebSocket"; };
     ws.onclose = () => {
+      if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+      if (relayWatchdog) { clearTimeout(relayWatchdog); relayWatchdog = null; }
       if (roomClosed) {
         setStatus("Desconectado", "err");
         return;
@@ -1817,11 +2162,14 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
         wsRetries++;
         const delayMs = wsRetries * 1200;
         setStatus(`Reconectando señalización (${wsRetries}/3)…`);
-        setTimeout(() => {
+        if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
           if (!roomClosed) connect();
         }, delayMs);
         return;
       }
+      cleanupSessionResources();
       setStatus("Desconectado", "err");
       try {
         if (window.parent && window.parent !== window) {
@@ -1831,7 +2179,110 @@ pub const WATCH_HTML: &str = r##"<!doctype html>
     };
   }
 
-  connect();
+  function connectIroh() {
+    if (!irohWsUrl) { connect(); return; }
+    irohMode = true;
+    relayMode = true;
+    video.style.display = "none";
+    canvas.style.display = "block";
+    setStatus("Conectando iroh P2P (QUIC)…");
+    let gotAnyFrame = false;
+    let fellBack = false;
+    const fallbackToWebRtc = (reason) => {
+      if (fellBack || roomClosed) return;
+      fellBack = true;
+      try { if (irohWs) irohWs.close(); } catch {}
+      irohWs = null;
+      irohMode = false;
+      relayMode = false;
+      if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+      canvas.style.display = "none";
+      video.style.display = "block";
+      setStatus(`Fallback WebRTC (${reason})…`);
+      connect();
+    };
+    try {
+      irohWs = new WebSocket(irohWsUrl);
+      irohWs.binaryType = "arraybuffer";
+    } catch {
+      fallbackToWebRtc("ws-init");
+      return;
+    }
+    const startGuard = setTimeout(() => {
+      if (!gotAnyFrame && relayFrames === 0 && !fellBack) fallbackToWebRtc("timeout");
+    }, 6000);
+    irohWs.onopen = () => {
+      relayPrevTs = performance.now();
+      relayPrevFrames = 0;
+      relayPrevBytes = 0;
+      if (statsTimer) clearInterval(statsTimer);
+      statsTimer = setInterval(() => {
+        if (!irohMode || !statsOpen) return;
+        const now = performance.now();
+        const dt = Math.max(0.1, (now - relayPrevTs) / 1000);
+        const fps = Math.round((relayFrames - relayPrevFrames) / dt);
+        const mbps = (((relayBytes - relayPrevBytes) * 8) / dt / 1e6).toFixed(2);
+        relayPrevFrames = relayFrames;
+        relayPrevBytes = relayBytes;
+        relayPrevTs = now;
+        const rttTxt = irohRttMs != null ? `${Math.round(irohRttMs)} ms` : "–";
+        const linkTxt = irohPathMode === "iroh-direct" ? "iroh P2P Directo (QUIC)" : "iroh Relay (QUIC)";
+        statsBox.innerHTML =
+          `<div><span class="muted">Estado:</span> conectado (${irohPathMode})</div>` +
+          `<div><span class="muted">Enlace:</span> ${linkTxt}</div>` +
+          `<div><span class="muted">Vídeo:</span> ${relayW || "–"}×${relayH || "–"} @ ${fps} fps (H264)</div>` +
+          `<div><span class="muted">Frames dec.:</span> ${relayFrames} • ${mbps} Mbps</div>` +
+          `<div><span class="muted">RTT:</span> ${rttTxt} • Audio: ${relayAudioMode}</div>` +
+          formatClipHudLine() +
+          (lastError ? `<div class="err"><span class="muted">Error:</span> ${lastError}</div>` : "");
+      }, 1000);
+    };
+    irohWs.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        gotAnyFrame = true;
+        handleRelayBinary(ev.data);
+        return;
+      }
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "iroh-ready") {
+          hostLabel = `${msg.hostName || "Host"} • ${msg.sourceTitle || "Pantalla"}`;
+          irohPathMode = msg.mode || "iroh-direct";
+          irohRttMs = msg.rttMs != null ? Number(msg.rttMs) : null;
+          setStatus(`${hostLabel} • ${irohPathMode === "iroh-direct" ? "iroh P2P" : "iroh Relay"}…`);
+        } else if (msg.type === "iroh-path") {
+          irohPathMode = msg.mode || irohPathMode;
+          irohRttMs = msg.rttMs != null ? Number(msg.rttMs) : irohRttMs;
+          if (relayFrames > 0) {
+            setStatus(`${hostLabel} • En vivo (${irohPathMode === "iroh-direct" ? "iroh P2P" : "iroh Relay"})`, "ok");
+          }
+        } else if (msg.type === "iroh-closed") {
+          if (relayFrames === 0) {
+            fallbackToWebRtc("closed");
+          } else {
+            cleanupSessionResources();
+            setStatus("Desconectado", "err");
+            try {
+              if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ type: "sse-stream-ended", host: hostLabel, reason: "iroh-closed" }, "*");
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    };
+    irohWs.onerror = () => {
+      clearTimeout(startGuard);
+      if (relayFrames === 0) fallbackToWebRtc("error");
+    };
+    irohWs.onclose = () => {
+      clearTimeout(startGuard);
+      if (!fellBack && relayFrames === 0) fallbackToWebRtc("eof");
+    };
+  }
+
+  if (irohWsUrl) connectIroh();
+  else connect();
 })();
 </script>
 </body>

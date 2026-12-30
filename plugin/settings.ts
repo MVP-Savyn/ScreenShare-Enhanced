@@ -28,11 +28,6 @@ export const settings = definePluginSettings({
         description: "Mostrar HUD discreto con códec, FPS, Mbps, RTT y estado P2P/TURN",
         default: true
     },
-    postInviteToChat: {
-        type: OptionType.BOOLEAN,
-        description: "Enviar automáticamente el enlace de visualización P2P en el canal actual al iniciar",
-        default: true
-    },
     enableRichPresence: {
         type: OptionType.BOOLEAN,
         description: "Mostrar actividad Rich Presence con botón para unirse a la llamada (protege el enlace para quienes estén dentro)",

@@ -1,5 +1,6 @@
 mod audio_opus;
 mod backend;
+mod iroh_transport;
 mod media_rtc;
 mod net_nat;
 mod platform;
@@ -18,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::audio_opus::OpusBroadcaster;
+use crate::iroh_transport::IrohManager;
 use crate::media_rtc::MediaRtcHub;
 use crate::platform::AudioManager;
 use crate::process_guard::{spawn_parent_watchdog, ProcessGuard};
@@ -146,6 +148,7 @@ async fn main() {
     let opus = Arc::new(OpusBroadcaster::new());
     let tunnel = Arc::new(TunnelManager::new(guard.clone()));
     let media_rtc = Arc::new(MediaRtcHub::new(opus.clone()));
+    let iroh = Arc::new(IrohManager::new(shutdown.clone()));
 
     let pub_listener = match TcpListener::bind(("0.0.0.0", cli.media_port)).await {
         Ok(l) => l,
@@ -173,6 +176,7 @@ async fn main() {
         opus: opus.clone(),
         tunnel: tunnel.clone(),
         media_rtc: media_rtc.clone(),
+        iroh: iroh.clone(),
     };
 
     let pub_app = build_public_router(state.clone());
@@ -211,6 +215,7 @@ async fn main() {
     let _ = tokio::join!(pub_srv, ctrl_srv);
 
     info!("Shutting down screenshare-daemon cleanly...");
+    iroh.shutdown().await;
     media_rtc.stop_streamer().await;
     hub.close_all("El sidecar de ScreenShare Enhanced se ha cerrado.");
     opus.stop();

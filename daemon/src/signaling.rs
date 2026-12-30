@@ -32,6 +32,9 @@ pub const MAX_ROOM_PEERS: usize = 100;
 pub const WS_RATE_LIMIT_PER_IP_MAX: usize = 8;
 pub const WS_RATE_LIMIT_WINDOW_SECS: u64 = 10;
 
+/// Per-peer cooldown between automatic Relay → Swarm bridge rescue attempts.
+pub const RELAY_RESCUE_COOLDOWN_SECS: u64 = 15;
+
 pub fn compute_effective_direct_limit(
     upload_budget_mbps: u32,
     stream_bitrate_bps: u32,
@@ -47,18 +50,98 @@ pub fn compute_effective_direct_limit(
     fit.min(hard_cap)
 }
 
-#[derive(Debug, Clone, Default)]
+/// Computes the maximum sustainable encoder bitrate for the current room situation:
+/// - Always tries to deliver the MAXIMUM possible (`host_max_bps`) when there is no pressure.
+/// - Divides `upload_budget_mbps` (if configured) ONLY across viewers pulling directly from the
+///   host (`direct_count + relay_count`); viewers served via Swarm bridges cost 0 extra host upload.
+/// - Smoothly backs off on real relay backpressure (`dropped_recent > 0`) and ramps back up when clean.
+pub fn compute_dynamic_situation_ceiling_bps(
+    host_max_bps: u32,
+    upload_budget_mbps: u32,
+    direct_count: usize,
+    relay_count: usize,
+    dropped_recent: bool,
+    current_ceiling_bps: u32,
+) -> (u32, Option<String>) {
+    let host_cap = host_max_bps.max(800_000);
+    let min_floor = 1_500_000u32.min(host_cap);
+    let active_host_pulls = (direct_count + relay_count).max(1) as u64;
+
+    let (budget_cap, mut reason): (u32, Option<String>) = if upload_budget_mbps > 0 {
+        let budget_bps = (upload_budget_mbps as u64) * 1_000_000;
+        let per_pull = (budget_bps / active_host_pulls).clamp(min_floor as u64, host_cap as u64) as u32;
+        if per_pull < host_cap {
+            (
+                per_pull,
+                Some(format!(
+                    "Subida compartida ({} directo{} desde host • máx. {:.1} Mbps)",
+                    active_host_pulls,
+                    if active_host_pulls == 1 { "" } else { "s" },
+                    (per_pull as f32) / 1_000_000.0
+                )),
+            )
+        } else {
+            (host_cap, None)
+        }
+    } else {
+        (host_cap, None)
+    };
+
+    let cur = if current_ceiling_bps == 0 { budget_cap } else { current_ceiling_bps.min(budget_cap) };
+    let next = if relay_count > 0 && dropped_recent {
+        let reduced = ((cur as f32) * 0.85) as u32;
+        let clamped = reduced.clamp(min_floor, budget_cap);
+        reason = Some(format!(
+            "Saturación en Relay ({:.1} Mbps máx. para evitar cortes)",
+            (clamped as f32) / 1_000_000.0
+        ));
+        clamped
+    } else if cur < budget_cap {
+        (((cur as f32) * 1.08) as u32).clamp(cur + 150_000, budget_cap)
+    } else {
+        budget_cap
+    };
+
+    (next, reason)
+}
+
+#[derive(Debug, Clone)]
 pub struct SwarmNode {
     pub is_direct: bool,
     pub is_relay: bool,
     pub stream_ready: bool,
     pub queued: bool,
     pub can_relay: bool,
+    /// 0 = public IPv4 / global IPv6 super-peer, 1 = healthy direct WebRTC, 2 = strict/CGNAT or relay.
+    pub nat_tier: u8,
+    /// Active route label: "direct" | "swarm" | "turn" | "relay-cf" | "relay-ssh" | "queued".
+    pub transport: String,
     pub rtt_ms: Option<f64>,
     pub loss_pct: f32,
     pub depth: u32,
     pub parent_peer_id: Option<String>,
     pub children: Vec<String>,
+    pub last_rescue_at: Option<Instant>,
+}
+
+impl Default for SwarmNode {
+    fn default() -> Self {
+        Self {
+            is_direct: false,
+            is_relay: false,
+            stream_ready: false,
+            queued: false,
+            can_relay: false,
+            nat_tier: 2,
+            transport: "queued".to_string(),
+            rtt_ms: None,
+            loss_pct: 0.0,
+            depth: 0,
+            parent_peer_id: None,
+            children: Vec::new(),
+            last_rescue_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +170,7 @@ pub struct SignalingRoom {
     pub created_at_ms: u64,
     pub max_direct_viewers: usize,
     pub max_relay_viewers: usize,
+    pub upload_budget_mbps: u32,
     pub relay_active: AtomicUsize,
     pub turn_config: Option<TurnConfig>,
     pub peers: DashMap<String, PeerConn>,
@@ -191,12 +275,193 @@ impl SignalingRoom {
             .count()
     }
 
+    #[cfg(test)]
     pub fn update_peer_health(&self, peer_id: &str, rtt_ms: Option<f64>, loss_pct: f32, can_relay: bool) {
+        self.update_peer_health_with_nat(peer_id, rtt_ms, loss_pct, can_relay, None);
+    }
+
+    pub fn update_peer_health_with_nat(
+        &self,
+        peer_id: &str,
+        rtt_ms: Option<f64>,
+        loss_pct: f32,
+        can_relay: bool,
+        nat_tier: Option<u8>,
+    ) {
         if let Some(mut node) = self.swarm_nodes.get_mut(peer_id) {
             node.rtt_ms = rtt_ms;
             node.loss_pct = loss_pct.clamp(0.0, 100.0);
             node.can_relay = can_relay;
+            if let Some(t) = nat_tier {
+                node.nat_tier = t.min(2);
+            } else if !node.is_relay && node.stream_ready && node.loss_pct < 2.0 && node.rtt_ms.unwrap_or(50.0) < 100.0 && node.nat_tier > 1 {
+                node.nat_tier = 1;
+            }
         }
+    }
+
+    pub fn mark_peer_transport(&self, peer_id: &str, transport: &str) {
+        if let Some(mut node) = self.swarm_nodes.get_mut(peer_id) {
+            node.transport = transport.to_string();
+        }
+    }
+
+    /// Picks viewers currently stuck on Relay that can attempt a seamless upgrade/rescue via `bridge_id`.
+    /// Respects a per-peer cooldown so unreachable pairs never thrash.
+    pub fn pick_relay_rescue_targets(&self, bridge_id: &str) -> Vec<String> {
+        let Some(bridge) = self.swarm_nodes.get(bridge_id) else {
+            return Vec::new();
+        };
+        if bridge.is_relay || !bridge.stream_ready || !bridge.can_relay || bridge.nat_tier > 1 {
+            return Vec::new();
+        }
+        let available_slots = MAX_CHILDREN_PER_VIEWER.saturating_sub(bridge.children.len());
+        if available_slots == 0 {
+            return Vec::new();
+        }
+        drop(bridge);
+
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(RELAY_RESCUE_COOLDOWN_SECS);
+        let mut candidates = Vec::new();
+        for entry in self.swarm_nodes.iter() {
+            let vid = entry.key();
+            let vnode = entry.value();
+            if vid == bridge_id || !vnode.is_relay || !self.peers.contains_key(vid) {
+                continue;
+            }
+            if let Some(prev) = vnode.last_rescue_at {
+                if now.duration_since(prev) < cooldown {
+                    continue;
+                }
+            }
+            candidates.push(vid.clone());
+            if candidates.len() >= available_slots {
+                break;
+            }
+        }
+        for vid in &candidates {
+            if let Some(mut vn) = self.swarm_nodes.get_mut(vid) {
+                vn.last_rescue_at = Some(now);
+            }
+        }
+        candidates
+    }
+
+    /// Attaches `child_id` onto `bridge_id` when a background rescue P2P handshake succeeds.
+    pub fn promote_rescued_viewer(&self, child_id: &str, bridge_id: &str) -> bool {
+        let Some(parent_depth) = self.swarm_nodes.get(bridge_id).map(|n| n.depth) else {
+            return false;
+        };
+        let was_relay = self
+            .swarm_nodes
+            .get(child_id)
+            .map(|n| n.is_relay)
+            .unwrap_or(false);
+        if was_relay {
+            self.release_relay_slot();
+        }
+        if let Some(mut pn) = self.swarm_nodes.get_mut(bridge_id) {
+            if !pn.children.iter().any(|c| c == child_id) {
+                pn.children.push(child_id.to_string());
+            }
+        }
+        if let Some(mut cn) = self.swarm_nodes.get_mut(child_id) {
+            cn.is_direct = false;
+            cn.is_relay = false;
+            cn.queued = false;
+            cn.can_relay = true;
+            cn.depth = parent_depth + 1;
+            cn.parent_peer_id = Some(bridge_id.to_string());
+            cn.transport = "swarm".to_string();
+            return true;
+        }
+        false
+    }
+
+    /// Structured live routing breakdown for the host preview and Info popover.
+    pub fn routing_summary(
+        &self,
+        tunnel_provider: &str,
+        effective_bitrate_bps: u32,
+        host_max_bitrate_bps: u32,
+        quality_cap_reason: Option<&str>,
+    ) -> serde_json::Value {
+        let mut direct = 0usize;
+        let mut swarm = 0usize;
+        let mut turn = 0usize;
+        let mut relay_cf = 0usize;
+        let mut relay_ssh = 0usize;
+        let mut queued = 0usize;
+        let mut viewers = Vec::new();
+        let mut bridges = Vec::new();
+
+        for entry in self.swarm_nodes.iter() {
+            let pid = entry.key();
+            let node = entry.value();
+            let name = self
+                .peers
+                .get(pid)
+                .map(|p| p.meta.name.clone())
+                .unwrap_or_else(|| "Espectador".to_string());
+            let parent_name = node.parent_peer_id.as_ref().and_then(|par| {
+                self.peers.get(par).map(|p| p.meta.name.clone())
+            });
+            let mode = match node.transport.as_str() {
+                "turn" => { turn += 1; "turn" }
+                "swarm" => { swarm += 1; "swarm" }
+                "relay-ssh" => { relay_ssh += 1; "relay-ssh" }
+                "relay-cf" => { relay_cf += 1; "relay-cf" }
+                "direct" => { direct += 1; "direct" }
+                _ => {
+                    if node.is_relay {
+                        if tunnel_provider == "localhost.run" { relay_ssh += 1; "relay-ssh" } else { relay_cf += 1; "relay-cf" }
+                    } else if node.parent_peer_id.is_some() {
+                        swarm += 1;
+                        "swarm"
+                    } else if node.is_direct && !node.queued {
+                        direct += 1;
+                        "direct"
+                    } else {
+                        queued += 1;
+                        "queued"
+                    }
+                }
+            };
+            if !node.is_relay && !node.children.is_empty() {
+                bridges.push(serde_json::json!({
+                    "name": name,
+                    "natTier": node.nat_tier,
+                    "childrenCount": node.children.len()
+                }));
+            }
+            viewers.push(serde_json::json!({
+                "name": name,
+                "mode": mode,
+                "natTier": node.nat_tier,
+                "parentName": parent_name,
+                "childrenCount": node.children.len(),
+                "rttMs": node.rtt_ms.map(|r| r.round()),
+                "lossPct": (node.loss_pct * 10.0).round() / 10.0
+            }));
+        }
+
+        serde_json::json!({
+            "direct": direct,
+            "swarm": swarm,
+            "turn": turn,
+            "relayCf": relay_cf,
+            "relaySsh": relay_ssh,
+            "queued": queued,
+            "tunnelProvider": tunnel_provider,
+            "turnConfigured": self.turn_config.as_ref().map(|t| t.is_valid()).unwrap_or(false),
+            "uploadBudgetMbps": self.upload_budget_mbps,
+            "effectiveBitrateBps": effective_bitrate_bps,
+            "hostMaxBitrateBps": host_max_bitrate_bps,
+            "qualityCapReason": quality_cap_reason,
+            "bridges": bridges,
+            "viewers": viewers
+        })
     }
 
     /// Returns true if `candidate_id` is `peer_id` or a descendant of `peer_id` (prevents relay cycles).
@@ -222,9 +487,9 @@ impl SignalingRoom {
         false
     }
 
-    fn pick_best_parent(&self, peer_id: &str) -> Option<(String, u32)> {
-        // First pass: ONLY non-Relay WebRTC ready nodes, scored by health, depth, and child count.
-        let mut best_webrtc: Option<(String, u32, (u32, u8, u32, usize))> = None;
+    pub fn pick_best_parent(&self, peer_id: &str) -> Option<(String, u32)> {
+        // First pass: ONLY non-Relay WebRTC ready nodes, prioritizing public/non-CGNAT NAT tier first!
+        let mut best_webrtc: Option<(String, u32, (u8, u32, u8, u32, usize))> = None;
         let mut best_relay: Option<(String, u32, (u32, usize))> = None;
 
         for entry in self.swarm_nodes.iter() {
@@ -256,7 +521,7 @@ impl SignalingRoom {
                 0
             };
             let rtt_bucket = (node.rtt_ms.unwrap_or(40.0).clamp(0.0, 2000.0) / 25.0) as u32;
-            let score = (node.depth, bad_health, rtt_bucket, node.children.len());
+            let score = (node.nat_tier, node.depth, bad_health, rtt_bucket, node.children.len());
             if best_webrtc.as_ref().map_or(true, |(_, _, b)| score < *b) {
                 best_webrtc = Some((cid.clone(), node.depth, score));
             }
@@ -298,11 +563,14 @@ impl SignalingRoom {
                     stream_ready: false,
                     queued: false,
                     can_relay: true,
+                    nat_tier: 2,
+                    transport: "direct".to_string(),
                     rtt_ms: None,
                     loss_pct: 0.0,
                     depth: 0,
                     parent_peer_id: None,
                     children: existing_children,
+                    last_rescue_at: None,
                 },
             );
             return (true, None, 0);
@@ -323,11 +591,14 @@ impl SignalingRoom {
                     stream_ready: false,
                     queued: false,
                     can_relay: true,
+                    nat_tier: 2,
+                    transport: "swarm".to_string(),
                     rtt_ms: None,
                     loss_pct: 0.0,
                     depth,
                     parent_peer_id: Some(parent_id.clone()),
                     children: existing_children,
+                    last_rescue_at: None,
                 },
             );
             return (false, Some(parent_id), depth);
@@ -342,11 +613,14 @@ impl SignalingRoom {
                 stream_ready: false,
                 queued: true,
                 can_relay: false,
+                nat_tier: 2,
+                transport: "queued".to_string(),
                 rtt_ms: None,
                 loss_pct: 0.0,
                 depth: 0,
                 parent_peer_id: None,
                 children: existing_children,
+                last_rescue_at: None,
             },
         );
         (false, None, 0)
@@ -387,6 +661,8 @@ impl SignalingRoom {
             node.is_relay = true;
             node.queued = false;
             node.can_relay = false;
+            node.nat_tier = 2;
+            node.transport = "relay-cf".to_string();
             node.parent_peer_id = None;
             node.depth = 0;
         }
@@ -525,6 +801,7 @@ impl SignalingHub {
             created_at_ms,
             max_direct_viewers,
             max_relay_viewers,
+            upload_budget_mbps: req.upload_budget_mbps.unwrap_or(0),
             relay_active: AtomicUsize::new(0),
             turn_config,
             peers: DashMap::new(),
@@ -839,5 +1116,61 @@ mod tests {
         assert_eq!(compute_effective_direct_limit(25, 10_000_000, 6), 2);
         assert_eq!(compute_effective_direct_limit(8, 12_000_000, 6), 1);
         assert_eq!(compute_effective_direct_limit(0, 10_000_000, 3), 3);
+    }
+
+    #[tokio::test]
+    async fn nat_tier_prefers_public_bridge_and_rescues_relay_viewers() {
+        let hub = SignalingHub::new();
+        let info = hub.create_room(empty_req(), 8765, None, None).await;
+        let room = hub.rooms.get(&info.room_id).unwrap().clone();
+
+        // Viewer A (behind CGNAT) falls back to Relay
+        insert_peer(&room, "v_cgnat");
+        room.assign_swarm_slot("v_cgnat");
+        room.mark_peer_relay_mode("v_cgnat");
+
+        // Viewer B (strict/CGNAT) joins direct, ready
+        insert_peer(&room, "v_b");
+        room.assign_swarm_slot("v_b");
+        room.update_peer_health_with_nat("v_b", Some(20.0), 0.1, true, Some(2));
+        room.mark_stream_ready("v_b");
+
+        // Viewer C (public IP super-peer, nat_tier=0) joins and becomes ready
+        insert_peer(&room, "v_pub");
+        room.assign_swarm_slot("v_pub");
+        room.update_peer_health_with_nat("v_pub", Some(35.0), 0.0, true, Some(0));
+        room.mark_stream_ready("v_pub");
+
+        // Must prefer public super-peer v_pub over v_b!
+        let (best, _) = room.pick_best_parent("v_new").unwrap();
+        assert_eq!(best, "v_pub");
+
+        // Must offer v_cgnat for rescue via v_pub, then honor cooldown!
+        let rescues = room.pick_relay_rescue_targets("v_pub");
+        assert_eq!(rescues, vec!["v_cgnat".to_string()]);
+        assert!(room.pick_relay_rescue_targets("v_pub").is_empty());
+
+        // Promoting rescued viewer frees relay slot and attaches to v_pub
+        assert!(room.promote_rescued_viewer("v_cgnat", "v_pub"));
+        assert_eq!(room.relay_viewer_count(), 0);
+        assert_eq!(room.swarm_viewer_count(), 1);
+    }
+
+    #[test]
+    fn dynamic_ceiling_accounts_for_swarm_and_upload_budget() {
+        // 2 direct viewers share 20 Mbps budget -> 10 Mbps max each
+        let (c1, r1) = compute_dynamic_situation_ceiling_bps(18_000_000, 20, 2, 0, false, 18_000_000);
+        assert_eq!(c1, 10_000_000);
+        assert!(r1.is_some());
+
+        // Single relay viewer with NO drops and plenty of budget keeps full configured ceiling!
+        let (c2, r2) = compute_dynamic_situation_ceiling_bps(12_000_000, 0, 0, 1, false, 12_000_000);
+        assert_eq!(c2, 12_000_000);
+        assert!(r2.is_none());
+
+        // Relay viewer experiencing real drops backs off smoothly by ~15%
+        let (c3, r3) = compute_dynamic_situation_ceiling_bps(12_000_000, 0, 0, 1, true, 12_000_000);
+        assert!(c3 < 12_000_000 && c3 >= 1_500_000);
+        assert!(r3.unwrap().contains("Relay"));
     }
 }

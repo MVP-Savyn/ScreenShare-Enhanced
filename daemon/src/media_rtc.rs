@@ -19,6 +19,8 @@ use dashmap::DashMap;
 use tokio::sync::mpsc;
 
 #[cfg(windows)]
+use socket2::SockRef;
+#[cfg(windows)]
 use str0m::change::SdpPendingOffer;
 #[cfg(windows)]
 use str0m::media::{Direction, MediaKind, MediaTime, Mid, Pt};
@@ -53,28 +55,54 @@ pub struct PeerNetStats {
 
 /// Pure helper: computes target encoder bitrate from host ceiling and measured congestion
 /// (RTCP packet loss fraction / TWCC or REMB BWE estimate).
+#[cfg(test)]
 pub fn compute_adaptive_bitrate_bps(
     host_max_bps: u32,
     current_bps: u32,
     worst_loss: f32,
     lowest_bwe_bps: Option<u64>,
 ) -> u32 {
-    let min_floor = 800_000u32.min(host_max_bps.max(800_000));
-    let mut target = current_bps.clamp(min_floor, host_max_bps.max(min_floor));
-    if worst_loss > 0.04 {
+    compute_adaptive_bitrate_with_rtt_bps(host_max_bps, current_bps, worst_loss, lowest_bwe_bps, None)
+}
+
+/// RTT-aware adaptive bitrate control:
+/// - On local/LAN links (`rtt <= 3 ms`), brief burst loss is almost always UDP socket queueing
+///   rather than WAN congestion, so avoid crushing bitrate into pixelated soup.
+/// - Enforces a sensible quality floor (`max(2 Mbps, 1/3 host_max)`) while still respecting real BWE.
+pub fn compute_adaptive_bitrate_with_rtt_bps(
+    host_max_bps: u32,
+    current_bps: u32,
+    worst_loss: f32,
+    lowest_bwe_bps: Option<u64>,
+    max_rtt_ms: Option<f64>,
+) -> u32 {
+    let ceiling = host_max_bps.max(800_000);
+    let loss_floor = (ceiling / 3).max(2_000_000).min(ceiling);
+    let hard_floor = 1_200_000u32.min(ceiling);
+    let is_local_link = matches!(max_rtt_ms, Some(rtt) if rtt <= 3.0);
+
+    let mut target = current_bps.clamp(loss_floor, ceiling);
+    if is_local_link {
+        if worst_loss > 0.08 {
+            target = ((target as f32) * 0.92) as u32;
+        } else if worst_loss < 0.03 && target < ceiling {
+            target = ((target as f32) * 1.18) as u32;
+        }
+    } else if worst_loss > 0.04 {
         target = ((target as f32) * 0.80) as u32;
     } else if worst_loss > 0.02 {
         target = ((target as f32) * 0.92) as u32;
-    } else if worst_loss < 0.01 && target < host_max_bps {
-        target = ((target as f32) * 1.12) as u32;
+    } else if worst_loss < 0.01 && target < ceiling {
+        target = ((target as f32) * 1.14) as u32;
     }
+    target = target.clamp(loss_floor, ceiling);
     if let Some(bwe) = lowest_bwe_bps {
         if bwe > 0 {
             let bwe_u32 = bwe.min(u32::MAX as u64) as u32;
             target = target.min((bwe_u32 as f32 * 0.90) as u32);
         }
     }
-    target.clamp(min_floor, host_max_bps.max(min_floor))
+    target.clamp(hard_floor, ceiling)
 }
 
 #[cfg(windows)]
@@ -129,6 +157,11 @@ impl MediaRtcHub {
     }
     pub fn effective_bitrate_bps(&self) -> u32 {
         self.effective_bitrate_bps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_effective_bitrate_bps(&self, bitrate_bps: u32) {
+        let ceiling = self.host_max_bitrate_bps.load(Ordering::Relaxed).max(800_000);
+        self.effective_bitrate_bps.store(bitrate_bps.clamp(800_000, ceiling), Ordering::Relaxed);
     }
     pub async fn set_turn_config(&self, cfg: Option<TurnConfig>) {
         *self.turn_cfg.write().await = cfg;
@@ -196,6 +229,11 @@ impl MediaRtcHub {
         self.effective_bitrate_bps.load(Ordering::Relaxed)
     }
 
+    pub fn set_effective_bitrate_bps(&self, bitrate_bps: u32) {
+        let ceiling = self.host_max_bitrate_bps.load(Ordering::Relaxed).max(800_000);
+        self.effective_bitrate_bps.store(bitrate_bps.clamp(800_000, ceiling), Ordering::Relaxed);
+    }
+
     pub async fn set_turn_config(&self, cfg: Option<TurnConfig>) {
         *self.turn_cfg.write().await = cfg;
     }
@@ -253,17 +291,21 @@ impl MediaRtcHub {
         };
         let mut worst_loss = 0.0f32;
         let mut lowest_bwe: Option<u64> = None;
+        let mut max_rtt: Option<f64> = None;
         for e in self.peer_stats.iter() {
             let st = e.value();
             if st.loss_fraction > worst_loss {
                 worst_loss = st.loss_fraction;
+            }
+            if let Some(r) = st.rtt_ms {
+                max_rtt = Some(max_rtt.map_or(r, |prev| prev.max(r)));
             }
             if let Some(b) = st.bwe_bps {
                 lowest_bwe = Some(lowest_bwe.map_or(b, |prev| prev.min(b)));
             }
         }
         let current = self.effective_bitrate_bps.load(Ordering::Relaxed);
-        let next = compute_adaptive_bitrate_bps(hbr, current, worst_loss, lowest_bwe);
+        let next = compute_adaptive_bitrate_with_rtt_bps(hbr, current, worst_loss, lowest_bwe, max_rtt);
         if next.abs_diff(current) >= 200_000 {
             self.effective_bitrate_bps.store(next, Ordering::Relaxed);
             streamer.set_bitrate_only(next);
@@ -466,6 +508,13 @@ async fn run_viewer_peer_loop(
     let socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| format!("UDP bind failed: {e}"))?;
+    // Enlarge OS UDP buffers from Windows' ~64 KB default to 4 MB so IDR/high-motion
+    // frame bursts never overflow and trigger false packet loss + ABR collapse.
+    {
+        let sock_ref = SockRef::from(&socket);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
     let local_port = socket.local_addr().map_err(|e| e.to_string())?.port();
 
     let now_start = Instant::now();
@@ -517,6 +566,11 @@ async fn run_viewer_peer_loop(
             }
         }
         if let Some((v6_sock, v6_ip, v6_port)) = v6_res {
+            {
+                let sock_ref = SockRef::from(&v6_sock);
+                let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+                let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+            }
             let v6_addr = SocketAddr::new(IpAddr::V6(v6_ip), v6_port);
             if let Ok(cand) = Candidate::host(v6_addr, "udp") {
                 rtc.add_local_candidate(cand);
@@ -594,6 +648,7 @@ async fn run_viewer_peer_loop(
     let mut h264_pt: Option<Pt> = None;
     let mut opus_pt: Option<Pt> = None;
     let mut waited_for_keyframe = false;
+    let mut last_kf_req = Instant::now() - Duration::from_secs(5);
     let mut first_v_pts_us: Option<u64> = None;
     let mut last_v_rel_us: Option<u64> = None;
     let mut first_a_pts_us: Option<u64> = None;
@@ -658,7 +713,12 @@ async fn run_viewer_peer_loop(
                         );
                     }
                     Event::KeyframeRequest(_) => {
-                        streamer.request_keyframe();
+                        // Throttle PLI-triggered IDRs (750 ms cooldown) so transient burst loss
+                        // cannot spiral into a keyframe storm that starves static screen text.
+                        if last_kf_req.elapsed() >= Duration::from_millis(750) {
+                            last_kf_req = Instant::now();
+                            streamer.request_keyframe();
+                        }
                     }
                     Event::MediaEgressStats(st) if st.mid == video_mid => {
                         if let Some(mut entry) = hub.peer_stats.get_mut(&peer_id) {
@@ -910,5 +970,13 @@ mod common_tests {
         // BWE ceiling pulls bitrate down to 90%
         let b3 = compute_adaptive_bitrate_bps(10_000_000, 10_000_000, 0.0, Some(3_000_000));
         assert_eq!(b3, 2_700_000);
+
+        // Local/LAN (rtt <= 3ms) ignores transient UDP burst loss <= 8% and keeps quality sharp
+        let b4 = compute_adaptive_bitrate_with_rtt_bps(12_000_000, 12_000_000, 0.06, None, Some(1.0));
+        assert_eq!(b4, 12_000_000);
+
+        // Local/LAN recovers quickly once loss clears
+        let b5 = compute_adaptive_bitrate_with_rtt_bps(12_000_000, 8_000_000, 0.01, None, Some(1.0));
+        assert!(b5 > 9_000_000 && b5 <= 12_000_000);
     }
 }
