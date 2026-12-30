@@ -7,16 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v1.1.0)"
+        description: "Release tag to build/publish (e.g. v1.3.0)"
         required: false
-        default: "v1.1.0"
+        default: "v1.3.0"
 
 permissions:
   contents: write
 
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.3.0' }}
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      TARGET_PLATFORM: win-x64
+      EXPECTED_SIDECAR: bin/screenshare-daemon.exe
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,11 +42,42 @@ jobs:
           cargo test --manifest-path daemon/Cargo.toml
           cargo build --release --manifest-path daemon/Cargo.toml
           node addon/build-addon.mjs
+      - name: Validate manifest and package contents
+        shell: pwsh
+        run: |
+          @'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dist = "release-out/addon-dist";
+          const m = JSON.parse(fs.readFileSync(path.join(dist, "manifest.json"), "utf8"));
+          const expectedVersion = process.env.RELEASE_TAG.trim().replace(/^v/i, "");
+          const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+          assert(m.id === "ScreenShareEnhanced", "Invalid id: " + m.id);
+          assert(m.name === "ScreenShare Enhanced", "Invalid name: " + m.name);
+          assert(m.version === expectedVersion, `Version mismatch: ${m.version} !== ${expectedVersion}`);
+          assert(m.repo === "MVP-Savyn/ScreenShare-Enhanced", "Invalid repo: " + m.repo);
+          assert(m.ipcPrefix === "ScreenShareEnhanced", "Invalid ipcPrefix: " + m.ipcPrefix);
+          assert(m.folderName === "src/userplugins/screenshareenhanced", "Invalid folderName: " + m.folderName);
+          assert(Array.isArray(m.platforms) && m.platforms.includes(process.env.TARGET_PLATFORM), "Missing platform " + process.env.TARGET_PLATFORM);
+          assert(m.sidecarBinary === process.env.EXPECTED_SIDECAR, `sidecarBinary mismatch: ${m.sidecarBinary} !== ${process.env.EXPECTED_SIDECAR}`);
+          assert(m.bin === "bin", "Invalid bin: " + m.bin);
+          assert(fs.existsSync(path.join(dist, m.sidecarBinary)), "Missing sidecar binary: " + m.sidecarBinary);
+          assert(m.entrypoints && typeof m.entrypoints === "object", "Missing entrypoints");
+          for (const [k, rel] of Object.entries(m.entrypoints)) {
+            if (rel === null) continue;
+            assert(typeof rel === "string" && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes(".."), `Unsafe entrypoint ${k}: ${rel}`);
+            assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
+          }
+          assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
+          console.log("Manifest validation passed:", JSON.stringify(m));
+          '@ | node -
       - name: Package Windows x64 zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out/pkg | Out-Null
-          Compress-Archive -Path "release-out/addon-dist/*" -DestinationPath "release-out/pkg/ScreenShareEnhanced-win-x64.zip" -CompressionLevel Optimal
+          Remove-Item -Force -ErrorAction SilentlyContinue "release-out/pkg/ScreenShareEnhanced-win-x64.zip"
+          Compress-Archive -Path "release-out/addon-dist/*" -DestinationPath "release-out/pkg/ScreenShareEnhanced-win-x64.zip" -CompressionLevel Optimal -Force
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-windows
@@ -48,6 +85,9 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    env:
+      TARGET_PLATFORM: macos-universal
+      EXPECTED_SIDECAR: bin/screenshare-daemon
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -75,11 +115,40 @@ jobs:
           codesign --force --sign - --timestamp=none daemon/target/release/screenshare-daemon
           codesign --verify --verbose daemon/target/release/screenshare-daemon
           node addon/build-addon.mjs
-      - name: Package macOS Universal zip & tar.gz
+      - name: Validate manifest and package contents
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dist = "release-out/addon-dist";
+          const m = JSON.parse(fs.readFileSync(path.join(dist, "manifest.json"), "utf8"));
+          const expectedVersion = process.env.RELEASE_TAG.trim().replace(/^v/i, "");
+          const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+          assert(m.id === "ScreenShareEnhanced", "Invalid id: " + m.id);
+          assert(m.name === "ScreenShare Enhanced", "Invalid name: " + m.name);
+          assert(m.version === expectedVersion, `Version mismatch: ${m.version} !== ${expectedVersion}`);
+          assert(m.repo === "MVP-Savyn/ScreenShare-Enhanced", "Invalid repo: " + m.repo);
+          assert(m.ipcPrefix === "ScreenShareEnhanced", "Invalid ipcPrefix: " + m.ipcPrefix);
+          assert(m.folderName === "src/userplugins/screenshareenhanced", "Invalid folderName: " + m.folderName);
+          assert(Array.isArray(m.platforms) && m.platforms.includes(process.env.TARGET_PLATFORM), "Missing platform " + process.env.TARGET_PLATFORM);
+          assert(m.sidecarBinary === process.env.EXPECTED_SIDECAR, `sidecarBinary mismatch: ${m.sidecarBinary} !== ${process.env.EXPECTED_SIDECAR}`);
+          assert(m.bin === "bin", "Invalid bin: " + m.bin);
+          assert(fs.existsSync(path.join(dist, m.sidecarBinary)), "Missing sidecar binary: " + m.sidecarBinary);
+          assert(m.entrypoints && typeof m.entrypoints === "object", "Missing entrypoints");
+          for (const [k, rel] of Object.entries(m.entrypoints)) {
+            if (rel === null) continue;
+            assert(typeof rel === "string" && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes(".."), `Unsafe entrypoint ${k}: ${rel}`);
+            assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
+          }
+          assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
+          console.log("Manifest validation passed:", JSON.stringify(m));
+          EOF
+      - name: Package macOS Universal zip
         run: |
           mkdir -p release-out/pkg
-          cp docs/install.sh release-out/addon-dist/install.sh
-          chmod 755 release-out/addon-dist/install.sh release-out/addon-dist/bin/screenshare-daemon
+          rm -f release-out/pkg/ScreenShareEnhanced-macos-universal.zip
+          chmod 755 release-out/addon-dist/bin/screenshare-daemon
           (cd release-out/addon-dist && zip -r ../pkg/ScreenShareEnhanced-macos-universal.zip .)
       - uses: actions/upload-artifact@v4
         with:
@@ -88,6 +157,9 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-latest
+    env:
+      TARGET_PLATFORM: linux-x64
+      EXPECTED_SIDECAR: bin/screenshare-daemon
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -109,19 +181,45 @@ jobs:
           cp daemon/target/x86_64-unknown-linux-gnu/release/screenshare-daemon daemon/target/release/screenshare-daemon
           chmod 755 daemon/target/release/screenshare-daemon
           node addon/build-addon.mjs
-      - name: Package Linux x64 tar.gz & zip
+      - name: Validate manifest and package contents
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dist = "release-out/addon-dist";
+          const m = JSON.parse(fs.readFileSync(path.join(dist, "manifest.json"), "utf8"));
+          const expectedVersion = process.env.RELEASE_TAG.trim().replace(/^v/i, "");
+          const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+          assert(m.id === "ScreenShareEnhanced", "Invalid id: " + m.id);
+          assert(m.name === "ScreenShare Enhanced", "Invalid name: " + m.name);
+          assert(m.version === expectedVersion, `Version mismatch: ${m.version} !== ${expectedVersion}`);
+          assert(m.repo === "MVP-Savyn/ScreenShare-Enhanced", "Invalid repo: " + m.repo);
+          assert(m.ipcPrefix === "ScreenShareEnhanced", "Invalid ipcPrefix: " + m.ipcPrefix);
+          assert(m.folderName === "src/userplugins/screenshareenhanced", "Invalid folderName: " + m.folderName);
+          assert(Array.isArray(m.platforms) && m.platforms.includes(process.env.TARGET_PLATFORM), "Missing platform " + process.env.TARGET_PLATFORM);
+          assert(m.sidecarBinary === process.env.EXPECTED_SIDECAR, `sidecarBinary mismatch: ${m.sidecarBinary} !== ${process.env.EXPECTED_SIDECAR}`);
+          assert(m.bin === "bin", "Invalid bin: " + m.bin);
+          assert(fs.existsSync(path.join(dist, m.sidecarBinary)), "Missing sidecar binary: " + m.sidecarBinary);
+          assert(m.entrypoints && typeof m.entrypoints === "object", "Missing entrypoints");
+          for (const [k, rel] of Object.entries(m.entrypoints)) {
+            if (rel === null) continue;
+            assert(typeof rel === "string" && !path.isAbsolute(rel) && !rel.split(/[\\/]/).includes(".."), `Unsafe entrypoint ${k}: ${rel}`);
+            assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
+          }
+          assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
+          console.log("Manifest validation passed:", JSON.stringify(m));
+          EOF
+      - name: Package Linux x64 zip
         run: |
           mkdir -p release-out/pkg
-          cp docs/install.sh release-out/addon-dist/install.sh
-          chmod 755 release-out/addon-dist/install.sh release-out/addon-dist/bin/screenshare-daemon
-          (cd release-out/addon-dist && tar -czf ../pkg/ScreenShareEnhanced-linux-x64.tar.gz .)
+          rm -f release-out/pkg/ScreenShareEnhanced-linux-x64.zip
+          chmod 755 release-out/addon-dist/bin/screenshare-daemon
           (cd release-out/addon-dist && zip -r ../pkg/ScreenShareEnhanced-linux-x64.zip .)
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-linux
-          path: |
-            release-out/pkg/ScreenShareEnhanced-linux-x64.tar.gz
-            release-out/pkg/ScreenShareEnhanced-linux-x64.zip
+          path: release-out/pkg/ScreenShareEnhanced-linux-x64.zip
 
   publish-release:
     needs: [build-windows, build-macos, build-linux]
@@ -133,22 +231,24 @@ jobs:
       - name: Publish assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.1.0' }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
           set -e
-          FILES=$(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) | sort)
-          mkdir -p checksums
-          rm -f checksums/SHA256SUMS.txt
-          for f in $FILES; do
-            sha256sum "$f" | awk '{print $1 "  " $2}' | sed 's|  artifacts/[^/]*/|  |' >> checksums/SHA256SUMS.txt
+          WIN_ZIP="artifacts/pkg-windows/ScreenShareEnhanced-win-x64.zip"
+          LINUX_ZIP="artifacts/pkg-linux/ScreenShareEnhanced-linux-x64.zip"
+          MAC_ZIP="artifacts/pkg-macos/ScreenShareEnhanced-macos-universal.zip"
+          for f in "$WIN_ZIP" "$LINUX_ZIP" "$MAC_ZIP"; do
+            if [ ! -f "$f" ]; then
+              echo "Missing expected asset: $f" >&2
+              exit 1
+            fi
           done
-          cat checksums/SHA256SUMS.txt
-          ASSETS="$FILES checksums/SHA256SUMS.txt"
+          ASSETS="$WIN_ZIP $LINUX_ZIP $MAC_ZIP"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" $ASSETS --clobber --repo "${{ github.repository }}"
           else
             gh release create "$TAG" $ASSETS \
               --repo "${{ github.repository }}" \
               --title "ScreenShare Enhanced $TAG" \
-              --notes "Paquetes multiplataforma (Windows x64, macOS Universal arm64+x86_64 firmado ad-hoc, Linux x64 compatible con Wayland/Hyprland) + SHA256SUMS.txt."
+              --notes "Paquetes multiplataforma (Windows x64, Linux x64 compatible con Wayland/Hyprland, macOS Universal arm64+x86_64 firmado ad-hoc)."
           fi

@@ -15,7 +15,7 @@
     linux: {
       label: 'Descargar para Linux (x64)',
       short: 'Linux (Wayland / Hyprland)',
-      url: BASE_DL + 'ScreenShareEnhanced-linux-x64.tar.gz'
+      url: BASE_DL + 'ScreenShareEnhanced-linux-x64.zip'
     }
   };
   function detectVisitorOs() {

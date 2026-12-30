@@ -1,13 +1,24 @@
 {
   "id": "ScreenShareEnhanced",
   "name": "ScreenShare Enhanced",
-  "version": "0.1.0",
+  "version": "1.3.0",
   "description": "Compartir pantalla P2P de alta calidad y bajo consumo con su propia tecnología WebRTC nativa y audio WASAPI aislado (sin eco de Discord). No utiliza las APIs ni servidores de streaming de Discord.",
-  "compatibleClients": ["vencord", "equicord"],
-  "optionalCompanionTo": "CinemaCord",
-  "defaultEnabled": false,
-  "ipcPrefix": "VencordPluginNative_ScreenShareEnhanced_",
-  "sidecarBinary": "bin/screenshare-daemon.exe",
+  "repo": "MVP-Savyn/ScreenShare-Enhanced",
+  "ipcPrefix": "ScreenShareEnhanced",
+  "folderName": "src/userplugins/screenshareenhanced",
+  "entrypoints": {
+    "native": "addon-native.cjs",
+    "renderer": "addon-renderer.js",
+    "css": "addon-renderer.css",
+    "preload": null
+  },
+  "bin": "bin",
+  "sidecarBinary": null,
+  "platforms": [
+    "win-x64",
+    "linux-x64",
+    "macos-universal"
+  ],
   "csp": {
     "connect-src": [
       "http://127.0.0.1:*",
@@ -19,5 +30,6 @@
       "https://*.trycloudflare.com",
       "blob:"
     ]
-  }
+  },
+  "allowFrameEmbedding": []
 }

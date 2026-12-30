@@ -152,13 +152,13 @@
       </section>
 
       <section class="docs-card" id="doc-firmas">
-        <h2>5. SmartScreen, Gatekeeper y Checksums SHA-256</h2>
-        <p>Cada release incluye <code>SHA256SUMS.txt</code> generado en GitHub Actions para verificar la integridad de los binarios.</p>
+        <h2>5. SmartScreen, Gatekeeper e Integridad</h2>
+        <p>Las releases publican únicamente paquetes <code>.zip</code> por plataforma (<code>ScreenShareEnhanced-win-x64.zip</code>, <code>ScreenShareEnhanced-linux-x64.zip</code> y <code>ScreenShareEnhanced-macos-universal.zip</code>). GitHub expone el digest SHA-256 de cada asset directamente en la página de la release y SuperCord valida la integridad ZIP32/CRC-32 al instalar.</p>
         <h3>Windows (SmartScreen / Firewall)</h3>
         <ul>
           <li>Si aparece <em>Windows protegió su PC</em>: pulsa <strong>Más información → Ejecutar de todas formas</strong>.</li>
           <li>Si cancelaste por error el aviso del Firewall, abre el selector de ScreenShare Enhanced y pulsa <strong>Permitir P2P</strong> (solicita elevación estándar UAC).</li>
-          <li>Verificar hash: <code>Get-FileHash ScreenShareEnhanced-win-x64.zip -Algorithm SHA256</code>.</li>
+          <li>Comprobar hash (opcional): <code>Get-FileHash ScreenShareEnhanced-win-x64.zip -Algorithm SHA256</code>.</li>
         </ul>
         <h3>macOS (Gatekeeper + Permiso de pantalla)</h3>
         <ul>
@@ -167,11 +167,11 @@
         <pre><code>xattr -dr com.apple.quarantine "$HOME/Library/Application Support/ScreenShareEnhanced"</code></pre>
         <ul>
           <li>Concede permiso en <em>Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla</em>.</li>
-          <li>Verificar hash: <code>shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code>.</li>
+          <li>Comprobar hash (opcional): <code>shasum -a 256 ScreenShareEnhanced-macos-universal.zip</code>.</li>
         </ul>
         <h3>Linux</h3>
         <ul>
-          <li>Verificar hash: <code>sha256sum -c SHA256SUMS.txt --ignore-missing</code>.</li>
+          <li>Comprobar hash (opcional): <code>sha256sum ScreenShareEnhanced-linux-x64.zip</code>.</li>
         </ul>
       </section>
 

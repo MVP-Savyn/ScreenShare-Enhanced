@@ -12,7 +12,7 @@ case "$OS" in
   Linux)
     DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
     INSTALL_DIR="$DATA_HOME/ScreenShareEnhanced/addon-dist"
-    ASSET="ScreenShareEnhanced-linux-x64.tar.gz"
+    ASSET="ScreenShareEnhanced-linux-x64.zip"
     ;;
   *)
     echo "Sistema no soportado por install.sh: $OS (usa el paquete Windows x64)." >&2
@@ -28,11 +28,7 @@ echo "Descargando $ASSET..."
 curl -fL "$URL" -o "$TMP/$ASSET"
 
 mkdir -p "$INSTALL_DIR"
-if [[ "$ASSET" == *.zip ]]; then
-  unzip -o "$TMP/$ASSET" -d "$INSTALL_DIR" >/dev/null
-else
-  tar -xzf "$TMP/$ASSET" -C "$INSTALL_DIR"
-fi
+unzip -o "$TMP/$ASSET" -d "$INSTALL_DIR" >/dev/null
 
 chmod +x "$INSTALL_DIR/bin/screenshare-daemon" 2>/dev/null || true
 
