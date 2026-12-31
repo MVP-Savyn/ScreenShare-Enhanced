@@ -69,6 +69,14 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
+          for (const lang of ["es", "en", "pt", "fr"]) {
+            const loc = m.i18n[lang];
+            assert(loc && typeof loc === "object", "Missing i18n locale: " + lang);
+            assert(typeof loc.short === "string" && loc.short.trim().length > 0, "Missing i18n.short for " + lang);
+            assert(typeof loc.summary === "string" && loc.summary.trim().length > 0, "Missing i18n.summary for " + lang);
+            assert(Array.isArray(loc.advantages) && loc.advantages.length > 0, "Missing i18n.advantages for " + lang);
+          }
           assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
           console.log("Manifest validation passed:", JSON.stringify(m));
           '@ | node -
@@ -141,6 +149,14 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
+          for (const lang of ["es", "en", "pt", "fr"]) {
+            const loc = m.i18n[lang];
+            assert(loc && typeof loc === "object", "Missing i18n locale: " + lang);
+            assert(typeof loc.short === "string" && loc.short.trim().length > 0, "Missing i18n.short for " + lang);
+            assert(typeof loc.summary === "string" && loc.summary.trim().length > 0, "Missing i18n.summary for " + lang);
+            assert(Array.isArray(loc.advantages) && loc.advantages.length > 0, "Missing i18n.advantages for " + lang);
+          }
           assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
           console.log("Manifest validation passed:", JSON.stringify(m));
           EOF
@@ -207,6 +223,14 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
+          for (const lang of ["es", "en", "pt", "fr"]) {
+            const loc = m.i18n[lang];
+            assert(loc && typeof loc === "object", "Missing i18n locale: " + lang);
+            assert(typeof loc.short === "string" && loc.short.trim().length > 0, "Missing i18n.short for " + lang);
+            assert(typeof loc.summary === "string" && loc.summary.trim().length > 0, "Missing i18n.summary for " + lang);
+            assert(Array.isArray(loc.advantages) && loc.advantages.length > 0, "Missing i18n.advantages for " + lang);
+          }
           assert(!fs.existsSync(path.join(dist, "install.sh")), "install.sh must not be packaged");
           console.log("Manifest validation passed:", JSON.stringify(m));
           EOF

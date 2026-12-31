@@ -1,7 +1,7 @@
 {
   "id": "ScreenShareEnhanced",
   "name": "ScreenShare Enhanced",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Compartir pantalla P2P de alta calidad y bajo consumo con su propia tecnología nativa (iroh QUIC + WebRTC) y audio WASAPI aislado (sin eco de Discord). No utiliza las APIs ni servidores de streaming de Discord.",
   "repo": "MVP-Savyn/ScreenShare-Enhanced",
   "ipcPrefix": "ScreenShareEnhanced",
@@ -31,5 +31,55 @@
       "blob:"
     ]
   },
-  "allowFrameEmbedding": []
+  "allowFrameEmbedding": [],
+  "i18n": {
+    "es": {
+      "short": "Comparte pantalla en alta calidad y a 60 o más FPS sin pagar Nitro, usando su propia conexión directa.",
+      "summary": "Te permite enseñar tu pantalla, un juego o una ventana con fluidez, nitidez y audio separado para que no se oiga el eco de la llamada. Funciona por su cuenta con conexiones directas entre usuarios y cambia solo al mejor método disponible si alguna red es más restrictiva. También incluye zoom con la rueda del ratón y opción para guardar clips recientes.",
+      "advantages": [
+        "Resolución alta (1080p, 1440p o fuente) y hasta 60, 80 o 120 FPS sin necesidad de Nitro.",
+        "Menor latencia y mejor calidad gracias a la conexión directa y al uso de tu tarjeta gráfica.",
+        "Audio de la ventana o del sistema separado para evitar eco de Discord.",
+        "Zoom en vivo con la rueda del ratón y guardado rápido de los últimos segundos en clips.",
+        "Se adapta automáticamente a cada red para que tus amigos puedan verlo aunque estén detrás de un router complicado, incluso desde el navegador sin instalar nada."
+      ],
+      "disclaimer": "No utiliza las APIs ni los servidores de streaming de Discord; funciona con su propia tecnología de conexión. En conexiones directas entre usuarios, tu red puede ser visible para el otro participante si no usas el modo de retransmisión o un servidor TURN propio."
+    },
+    "en": {
+      "short": "Share your screen in high quality at 60+ FPS without Nitro, using its own direct connection.",
+      "summary": "Lets you share your screen, a game, or a window smoothly and sharply, with separate audio so call voices never echo. It runs on its own using direct peer-to-peer connections and automatically switches to the best available route on restrictive networks. It also includes scroll-to-zoom and quick recent clips.",
+      "advantages": [
+        "High resolution (1080p, 1440p, or source) and up to 60, 80, or 120 FPS without needing Nitro.",
+        "Lower latency and sharper image thanks to direct connections and your graphics card.",
+        "Separate window or system audio to avoid Discord voice echo.",
+        "Live scroll-to-zoom and quick saving of recent moments as clips.",
+        "Automatically adapts to each network so friends can watch even behind strict routers, or right from a web browser with no plugin installed."
+      ],
+      "disclaimer": "Does not use Discord's streaming APIs or servers; it runs on its own independent connection technology. On direct peer-to-peer connections, your network address may be visible to the other participant unless you use relay mode or your own TURN server."
+    },
+    "pt": {
+      "short": "Compartilhe sua tela em alta qualidade a 60+ FPS sem Nitro, usando sua própria conexão direta.",
+      "summary": "Permite mostrar sua tela, um jogo ou uma janela com fluidez, nitidez e áudio separado para não repetir o som da chamada. Funciona de forma independente com conexões diretas entre usuários e escolhe sozinho a melhor rota disponível em redes mais restritivas. Também oferece zoom com a roda do mouse e salvamento rápido de clipes.",
+      "advantages": [
+        "Alta resolução (1080p, 1440p ou original) e até 60, 80 ou 120 FPS sem precisar de Nitro.",
+        "Menor atraso e imagem mais nítida usando conexões diretas e a sua placa de vídeo.",
+        "Áudio separado por janela ou sistema para evitar eco do Discord.",
+        "Zoom ao vivo com a roda do mouse e opção de salvar clipes recentes rapidamente.",
+        "Adapta-se automaticamente a cada rede para que seus amigos assistam mesmo atrás de roteadores difíceis, ou direto pelo navegador sem instalar nada."
+      ],
+      "disclaimer": "Não utiliza as APIs nem os servidores de transmissão do Discord; funciona com sua própria tecnologia de conexão. Em conexões diretas entre usuários, sua rede pode ficar visível ao outro participante caso você não use o modo de retransmissão ou um servidor TURN próprio."
+    },
+    "fr": {
+      "short": "Partagez votre écran en haute qualité à 60+ FPS sans Nitro, grâce à sa propre connexion directe.",
+      "summary": "Permet de montrer votre écran, un jeu ou une fenêtre avec fluidité, netteté et un son séparé pour éviter l'écho de l'appel. Il fonctionne de manière autonome avec des connexions directes entre utilisateurs et choisit automatiquement la meilleure route possible si un réseau est plus strict. Il inclut aussi le zoom à la molette et les clips récents.",
+      "advantages": [
+        "Haute résolution (1080p, 1440p ou source) et jusqu'à 60, 80 ou 120 FPS sans avoir besoin de Nitro.",
+        "Latence réduite et image plus nette grâce aux connexions directes et à votre carte graphique.",
+        "Audio de la fenêtre ou du système séparé pour éviter l'écho de Discord.",
+        "Zoom en direct à la molette et sauvegarde rapide des derniers instants en clips.",
+        "S'adapte automatiquement à chaque réseau pour que vos amis puissent regarder même derrière un routeur strict, ou depuis un navigateur sans rien installer."
+      ],
+      "disclaimer": "N'utilise ni les API ni les serveurs de streaming de Discord ; il fonctionne avec sa propre technologie de connexion. Lors de connexions directes entre utilisateurs, votre réseau peut être visible par l'autre participant si vous n'utilisez pas le mode relais ou votre propre serveur TURN."
+    }
+  }
 }

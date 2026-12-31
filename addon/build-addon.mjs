@@ -245,7 +245,10 @@ const generatedManifest = {
     sidecarBinary: hasSidecar ? sidecarRelPath : null,
     platforms: [targetPlatform],
     csp: baseManifest.csp || {},
-    allowFrameEmbedding: Array.isArray(baseManifest.allowFrameEmbedding) ? baseManifest.allowFrameEmbedding : []
+    allowFrameEmbedding: Array.isArray(baseManifest.allowFrameEmbedding) ? baseManifest.allowFrameEmbedding : [],
+    i18n: baseManifest.i18n && typeof baseManifest.i18n === "object" && !Array.isArray(baseManifest.i18n)
+        ? baseManifest.i18n
+        : {}
 };
 
 fs.writeFileSync(

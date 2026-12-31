@@ -1,6 +1,6 @@
 {
   "name": "screenshare-enhanced",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "P2P WebRTC ScreenShare plugin for Discord (Vencord/Equicord & CinemaCord companion) with native Rust capture & per-process WASAPI audio loopback — zero Discord streaming API usage.",
   "type": "module",
