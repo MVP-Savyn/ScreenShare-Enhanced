@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v1.3.0)"
+        description: "Release tag to build/publish (e.g. v1.4.2)"
         required: false
-        default: "v1.3.0"
+        default: "v1.4.2"
 
 permissions:
   contents: write
 
 env:
-  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.3.0' }}
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag || 'v1.4.2' }}
 
 jobs:
   build-windows:
@@ -69,6 +69,11 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.icon === "icon.svg", "Invalid icon: " + m.icon);
+          assert(!path.isAbsolute(m.icon) && !m.icon.split(/[\\/]/).includes(".."), "Unsafe icon path: " + m.icon);
+          const iconPath = path.join(dist, m.icon);
+          assert(fs.existsSync(iconPath), "Missing icon file: " + m.icon);
+          assert(fs.statSync(iconPath).size <= 64 * 1024, "Icon exceeds 64 KB limit");
           assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
           for (const lang of ["es", "en", "pt", "fr"]) {
             const loc = m.i18n[lang];
@@ -149,6 +154,11 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.icon === "icon.svg", "Invalid icon: " + m.icon);
+          assert(!path.isAbsolute(m.icon) && !m.icon.split(/[\\/]/).includes(".."), "Unsafe icon path: " + m.icon);
+          const iconPath = path.join(dist, m.icon);
+          assert(fs.existsSync(iconPath), "Missing icon file: " + m.icon);
+          assert(fs.statSync(iconPath).size <= 64 * 1024, "Icon exceeds 64 KB limit");
           assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
           for (const lang of ["es", "en", "pt", "fr"]) {
             const loc = m.i18n[lang];
@@ -223,6 +233,11 @@ jobs:
             assert(fs.existsSync(path.join(dist, rel)), `Missing entrypoint ${k}: ${rel}`);
           }
           assert(Array.isArray(m.allowFrameEmbedding), "allowFrameEmbedding must be an array");
+          assert(m.icon === "icon.svg", "Invalid icon: " + m.icon);
+          assert(!path.isAbsolute(m.icon) && !m.icon.split(/[\\/]/).includes(".."), "Unsafe icon path: " + m.icon);
+          const iconPath = path.join(dist, m.icon);
+          assert(fs.existsSync(iconPath), "Missing icon file: " + m.icon);
+          assert(fs.statSync(iconPath).size <= 64 * 1024, "Icon exceeds 64 KB limit");
           assert(m.i18n && typeof m.i18n === "object" && !Array.isArray(m.i18n), "Missing i18n object");
           for (const lang of ["es", "en", "pt", "fr"]) {
             const loc = m.i18n[lang];

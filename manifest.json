@@ -1,7 +1,7 @@
 {
   "id": "ScreenShareEnhanced",
   "name": "ScreenShare Enhanced",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Compartir pantalla P2P de alta calidad y bajo consumo con su propia tecnología nativa (iroh QUIC + WebRTC) y audio WASAPI aislado (sin eco de Discord). No utiliza las APIs ni servidores de streaming de Discord.",
   "repo": "MVP-Savyn/ScreenShare-Enhanced",
   "ipcPrefix": "ScreenShareEnhanced",
@@ -14,6 +14,7 @@
   },
   "bin": "bin",
   "sidecarBinary": null,
+  "icon": "icon.svg",
   "platforms": [
     "win-x64",
     "linux-x64",

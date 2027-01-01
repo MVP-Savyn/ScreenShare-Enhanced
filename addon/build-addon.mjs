@@ -232,6 +232,22 @@ const entrypoints = {
 const sidecarRelPath = `bin/${daemonExe}`;
 const hasSidecar = fs.existsSync(path.join(outDir, sidecarRelPath));
 
+let iconRelPath = null;
+const configuredIcon = typeof baseManifest.icon === "string" ? baseManifest.icon.trim() : "";
+if (configuredIcon && !path.isAbsolute(configuredIcon) && !configuredIcon.split(/[\\/]/).includes("..")) {
+    const iconSrc = path.join(rootDir, configuredIcon);
+    if (fs.existsSync(iconSrc)) {
+        const iconSize = fs.statSync(iconSrc).size;
+        if (iconSize > 64 * 1024) {
+            throw new Error(`Plugin icon "${configuredIcon}" exceeds 64 KB limit (${iconSize} bytes)`);
+        }
+        const iconDest = path.join(outDir, configuredIcon);
+        fs.mkdirSync(path.dirname(iconDest), { recursive: true });
+        fs.copyFileSync(iconSrc, iconDest);
+        iconRelPath = configuredIcon.replace(/\\/g, "/");
+    }
+}
+
 const generatedManifest = {
     id: baseManifest.id || "ScreenShareEnhanced",
     name: baseManifest.name || "ScreenShare Enhanced",
@@ -243,6 +259,7 @@ const generatedManifest = {
     entrypoints,
     bin: hasSidecar ? "bin" : null,
     sidecarBinary: hasSidecar ? sidecarRelPath : null,
+    icon: iconRelPath,
     platforms: [targetPlatform],
     csp: baseManifest.csp || {},
     allowFrameEmbedding: Array.isArray(baseManifest.allowFrameEmbedding) ? baseManifest.allowFrameEmbedding : [],
