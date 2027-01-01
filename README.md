@@ -96,3 +96,9 @@ El bundle generado queda en `release-out/addon-dist/`.
 - Web oficial: https://mvp-savyn.github.io/ScreenShare-Enhanced/
 - Documentación técnica: https://mvp-savyn.github.io/ScreenShare-Enhanced/docs.html
 - Repositorio: https://github.com/MVP-Savyn/ScreenShare-Enhanced
+
+---
+
+## Nota de desarrollo
+
+Este proyecto ha sido desarrollado mediante *vibecoding* asistido por IA ([Google Antigravity](https://antigravity.google/)), aplicando conocimientos informáticos y criterio técnico para cuidar el pipeline GPU, la seguridad y el buen rendimiento con bajo consumo de recursos.
